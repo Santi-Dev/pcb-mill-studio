@@ -15,6 +15,18 @@ const state = {
 // ── Init canvas ──────────────────────────────────────────────────────────
 const pcbCanvas = new PCBCanvas(document.getElementById('preview-canvas'));
 
+// ── Init G-code viewer ────────────────────────────────────────────────────
+const gcodeViewer = new GcodeViewer({
+  panelEl:  document.getElementById('gcode-viewer-panel'),
+  gutterEl: document.getElementById('gv-gutter'),
+  codeEl:   document.getElementById('gv-code'),
+  titleEl:  document.getElementById('gv-title'),
+  statsEl:  document.getElementById('viewer-stats'),
+});
+
+// Track which gcode is active in the viewer
+state.viewerGcodeKey = null;  // 'iso' | 'drl' | 'cut' | 'custom'
+
 // ── Init WebSocket ───────────────────────────────────────────────────────
 const ws = new SerialWS(handleWsMessage);
 ws.connect();
@@ -77,6 +89,22 @@ document.querySelectorAll('.tab').forEach(btn => {
     document.querySelectorAll('.tab-content').forEach(c => c.classList.remove('active'));
     btn.classList.add('active');
     document.getElementById(`tab-${tabId}`).classList.add('active');
+
+    // Show/hide viewer panel vs canvas
+    const viewerPanel = document.getElementById('gcode-viewer-panel');
+    const canvas = document.getElementById('preview-canvas');
+    const canvasCoords = document.getElementById('canvas-coords');
+    if (tabId === 'viewer') {
+      viewerPanel.style.display = 'flex';
+      canvas.style.display = 'none';
+      canvasCoords.style.display = 'none';
+      // Auto-load active gcode if available
+      _autoLoadViewer();
+    } else {
+      viewerPanel.style.display = 'none';
+      canvas.style.display = 'block';
+      canvasCoords.style.display = '';
+    }
   });
 });
 
@@ -242,6 +270,10 @@ async function generateGcode(endpoint, params, gcodeKey, dlBtn, sendBtn, filenam
     state[gcodeKey] = text;
     document.getElementById(dlBtn).disabled = false;
     document.getElementById(sendBtn).disabled = !state.cncConnected;
+    // Enable view button (id pattern: btn-view-iso / btn-view-drl / btn-view-cut)
+    const viewBtnId = dlBtn.replace('dl', 'view');
+    const viewBtn = document.getElementById(viewBtnId);
+    if (viewBtn) viewBtn.disabled = false;
 
     log(`${filename} generated (${text.split('\n').length} lines)`, 'ok');
 
@@ -269,6 +301,11 @@ document.getElementById('btn-dl-iso').addEventListener('click', () => downloadBl
 document.getElementById('btn-dl-drl').addEventListener('click', () => downloadBlob(state.drlGcode, 'drill.gcode'));
 document.getElementById('btn-dl-cut').addEventListener('click', () => downloadBlob(state.cutGcode, 'cutout.gcode'));
 
+// View buttons — open viewer tab with that gcode
+document.getElementById('btn-view-iso').addEventListener('click', () => openViewer('iso'));
+document.getElementById('btn-view-drl').addEventListener('click', () => openViewer('drl'));
+document.getElementById('btn-view-cut').addEventListener('click', () => openViewer('cut'));
+
 // Send to CNC buttons
 document.getElementById('btn-send-iso').addEventListener('click', () => { state.activeGcode = state.isoGcode; scheduleJob(); });
 document.getElementById('btn-send-drl').addEventListener('click', () => { state.activeGcode = state.drlGcode; scheduleJob(); });
@@ -276,6 +313,8 @@ document.getElementById('btn-send-cut').addEventListener('click', () => { state.
 
 function scheduleJob() {
   if (!state.activeGcode) return;
+  // Pre-load into viewer so it's ready to track execution
+  gcodeViewer.load(state.activeGcode, GCODE_NAMES[state.viewerGcodeKey] || 'gcode.gcode');
   // Switch to CNC tab
   document.querySelector('.tab[data-tab="cnc"]').click();
   document.getElementById('btn-start').disabled = false;
@@ -465,6 +504,13 @@ function handleWsMessage(type, msg) {
       const pct = msg.total > 0 ? (msg.current / msg.total * 100) : 0;
       document.getElementById('progress-fill').style.width = pct.toFixed(1) + '%';
       document.getElementById('progress-label').textContent = `${msg.current} / ${msg.total}`;
+      // Update viewer executing line
+      if (gcodeViewer.rawLines.length > 0) {
+        const idx = _resolveViewerLineIndex(msg.line || '');
+        if (idx >= 0 && idx < gcodeViewer.rawLines.length) {
+          gcodeViewer.setExecutingLine(idx);
+        }
+      }
       break;
     }
 
@@ -474,6 +520,7 @@ function handleWsMessage(type, msg) {
       document.getElementById('btn-pause').disabled = true;
       document.getElementById('btn-resume').disabled = true;
       document.getElementById('progress-fill').style.width = '100%';
+      gcodeViewer.resetExecution();
       log('Job complete ✓', 'ok');
       break;
 
@@ -486,6 +533,7 @@ function handleWsMessage(type, msg) {
       document.getElementById('btn-start').disabled = false;
       document.getElementById('btn-pause').disabled = true;
       document.getElementById('btn-resume').disabled = true;
+      gcodeViewer.resetExecution();
       log('Job stopped', 'warn');
       break;
 
@@ -493,6 +541,133 @@ function handleWsMessage(type, msg) {
       log('Error: ' + (msg.data || ''), 'error');
       break;
   }
+}
+
+// ── G-code viewer controls ────────────────────────────────────────────────
+
+const GCODE_KEYS = { iso: 'isoGcode', drl: 'drlGcode', cut: 'cutGcode' };
+const GCODE_NAMES = { iso: 'isolation.gcode', drl: 'drill.gcode', cut: 'cutout.gcode', custom: 'custom.gcode' };
+
+function openViewer(key) {
+  state.viewerGcodeKey = key;
+  // Switch to viewer tab
+  document.querySelector('.tab[data-tab="viewer"]').click();
+  // Highlight the right file-select button
+  document.querySelectorAll('.viewer-file-btn').forEach(b => {
+    b.classList.toggle('active', b.dataset.gcode === key);
+  });
+}
+
+function _autoLoadViewer() {
+  const key = state.viewerGcodeKey || 'iso';
+  _loadViewerGcode(key);
+}
+
+function _loadViewerGcode(key) {
+  if (key === 'custom') return; // handled by file input
+
+  const stateKey = GCODE_KEYS[key];
+  const text = state[stateKey];
+  if (!text) {
+    document.getElementById('gv-title').textContent = `${GCODE_NAMES[key]} — not generated yet`;
+    gcodeViewer.codeEl.innerHTML = '<span class="gv-cmt">; Generate G-code first from the G-code tab.</span>';
+    gcodeViewer.gutter.innerHTML = '<span class="gutter-line">1</span>';
+    ['stat-lines','stat-moves','stat-time','stat-dist'].forEach(id => document.getElementById(id).textContent = '—');
+    return;
+  }
+  gcodeViewer.load(text, GCODE_NAMES[key]);
+}
+
+// File-select buttons in viewer sidebar
+document.querySelectorAll('.viewer-file-btn').forEach(btn => {
+  btn.addEventListener('click', () => {
+    document.querySelectorAll('.viewer-file-btn').forEach(b => b.classList.remove('active'));
+    btn.classList.add('active');
+    const key = btn.dataset.gcode;
+    state.viewerGcodeKey = key;
+
+    if (key === 'custom') {
+      document.getElementById('custom-gcode-input').click();
+    } else {
+      _loadViewerGcode(key);
+    }
+  });
+});
+
+// Custom file upload
+document.getElementById('custom-gcode-input').addEventListener('change', (e) => {
+  const file = e.target.files[0];
+  if (!file) return;
+  const reader = new FileReader();
+  reader.onload = ev => {
+    state.customGcode = ev.target.result;
+    gcodeViewer.load(ev.target.result, file.name);
+    state.viewerGcodeKey = 'custom';
+    log(`Loaded external file: ${file.name}`, 'info');
+  };
+  reader.readAsText(file);
+});
+
+// Viewer download / send buttons
+document.getElementById('viewer-btn-dl').addEventListener('click', () => {
+  const key = state.viewerGcodeKey;
+  const text = key === 'custom' ? state.customGcode : state[GCODE_KEYS[key]];
+  if (text) downloadBlob(text, GCODE_NAMES[key] || 'gcode.gcode');
+});
+
+document.getElementById('viewer-btn-send').addEventListener('click', () => {
+  const key = state.viewerGcodeKey;
+  const text = gcodeViewer.getText(); // use potentially-edited content
+  if (!text) return alert('No G-code loaded.');
+  if (!state.cncConnected) return alert('Connect to CNC first.');
+  // Store back so Start uses edited version
+  if (key && GCODE_KEYS[key]) state[GCODE_KEYS[key]] = text;
+  state.activeGcode = text;
+  // Switch to CNC tab
+  document.querySelector('.tab[data-tab="cnc"]').click();
+  document.getElementById('btn-start').disabled = false;
+  log(`G-code from viewer loaded (${text.split('\n').length} lines). Press ▶ Start.`, 'info');
+});
+
+// ── Find bar ─────────────────────────────────────────────────────────────
+
+document.getElementById('gv-btn-find').addEventListener('click', () => {
+  const bar = document.getElementById('gv-find-bar');
+  bar.style.display = bar.style.display === 'none' ? 'flex' : 'none';
+  if (bar.style.display !== 'none') document.getElementById('gv-find-input').focus();
+});
+
+document.getElementById('gv-find-input').addEventListener('input', (e) => {
+  const count = gcodeViewer.find(e.target.value);
+  document.getElementById('gv-find-count').textContent = count ? `${count} result${count !== 1 ? 's' : ''}` : 'No results';
+});
+
+document.getElementById('gv-find-next').addEventListener('click', () => gcodeViewer.findNext());
+document.getElementById('gv-find-prev').addEventListener('click', () => gcodeViewer.findPrev());
+document.getElementById('gv-find-close').addEventListener('click', () => {
+  document.getElementById('gv-find-bar').style.display = 'none';
+  gcodeViewer.find('');
+});
+
+document.getElementById('gv-find-input').addEventListener('keydown', (e) => {
+  if (e.key === 'Enter') { e.shiftKey ? gcodeViewer.findPrev() : gcodeViewer.findNext(); }
+  if (e.key === 'Escape') document.getElementById('gv-find-close').click();
+});
+
+// ── Word wrap toggle ──────────────────────────────────────────────────────
+document.getElementById('gv-wrap').addEventListener('change', (e) => {
+  document.getElementById('gv-code').classList.toggle('wrap', e.target.checked);
+});
+
+// ── Track execution lines in viewer ──────────────────────────────────────
+
+function _resolveViewerLineIndex(gcodeLineText) {
+  // Map the executed gcode line back to line index in viewer
+  const lines = gcodeViewer.rawLines;
+  for (let i = gcodeViewer.currentLine + 1; i < lines.length; i++) {
+    if (lines[i].trim() === gcodeLineText.trim()) return i;
+  }
+  return gcodeViewer.currentLine + 1;
 }
 
 // Scan ports on load

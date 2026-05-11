@@ -446,5 +446,166 @@ label input[type="number"]:focus {
 .log-line.status  { color: #555; }
 .log-line.info    { color: var(--text); }
 
+/* ═══════════════════ VIEWER TAB SIDEBAR ════════════════════════════ */
+.viewer-file-select {
+  display: flex; gap: 4px; flex-wrap: wrap;
+  margin-bottom: 10px;
+}
+.viewer-file-btn {
+  padding: 5px 10px;
+  background: var(--bg);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  color: var(--text-muted);
+  cursor: pointer; font-size: 11px; font-weight: 500;
+  transition: all 0.12s;
+}
+.viewer-file-btn:hover { border-color: var(--accent); color: var(--text); }
+.viewer-file-btn.active {
+  background: var(--accent);
+  border-color: var(--accent);
+  color: #0d1117; font-weight: 600;
+}
+
+.viewer-stats-section { padding-bottom: 0; }
+.viewer-stats {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 6px;
+}
+.stat-item {
+  background: var(--bg);
+  border: 1px solid var(--border-lite);
+  border-radius: var(--radius);
+  padding: 7px 10px;
+  display: flex; flex-direction: column; gap: 2px;
+}
+.stat-label { font-size: 10px; color: var(--text-muted); text-transform: uppercase; letter-spacing: 0.5px; }
+.stat-val   { font-size: 14px; font-family: var(--font-mono); color: var(--text); font-weight: 600; }
+
+.viewer-actions { display: flex; gap: 8px; }
+
+/* ═══════════════════════ G-CODE VIEWER PANEL ════════════════════════ */
+.gcode-viewer-panel {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  flex-direction: column;
+  background: var(--bg);
+  z-index: 10;
+}
+
+.gv-toolbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 6px 14px;
+  background: var(--bg-panel);
+  border-bottom: 1px solid var(--border);
+  flex-shrink: 0;
+  gap: 12px;
+}
+.gv-title {
+  font-family: var(--font-mono);
+  font-size: 12px;
+  color: var(--text-muted);
+}
+.gv-toolbar-right { display: flex; align-items: center; gap: 10px; }
+
+.gv-progress-badge {
+  font-family: var(--font-mono);
+  font-size: 11px;
+  background: var(--green);
+  color: #0d1117;
+  padding: 2px 8px;
+  border-radius: 10px;
+  font-weight: 600;
+}
+
+.gv-find-bar {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 5px 12px;
+  background: var(--bg-panel);
+  border-bottom: 1px solid var(--border);
+  flex-shrink: 0;
+}
+.gv-find-bar input {
+  background: var(--bg);
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  color: var(--text);
+  padding: 4px 8px;
+  font-size: 12px;
+  font-family: var(--font-mono);
+  width: 180px;
+}
+.gv-find-bar input:focus { outline: none; border-color: var(--accent); }
+#gv-find-count { font-size: 11px; color: var(--text-muted); min-width: 60px; }
+
+.gv-body {
+  flex: 1;
+  display: flex;
+  overflow: hidden;
+}
+
+.gv-gutter {
+  width: 52px;
+  min-width: 52px;
+  background: var(--bg-panel);
+  border-right: 1px solid var(--border-lite);
+  overflow: hidden;
+  font-family: var(--font-mono);
+  font-size: 12px;
+  line-height: 1.7;
+  color: #444c56;
+  padding: 8px 6px 8px 0;
+  text-align: right;
+  user-select: none;
+  pointer-events: none;
+}
+.gv-gutter .gutter-line { display: block; padding-right: 8px; }
+.gv-gutter .gutter-line.active { color: var(--accent); }
+.gv-gutter .gutter-line.exec { background: rgba(63,185,80,0.12); color: var(--green); }
+
+.gv-code {
+  flex: 1;
+  overflow: auto;
+  padding: 8px 14px;
+  margin: 0;
+  font-family: var(--font-mono);
+  font-size: 12px;
+  line-height: 1.7;
+  color: var(--text);
+  background: transparent;
+  border: none;
+  outline: none;
+  white-space: pre;
+  tab-size: 2;
+}
+.gv-code.wrap { white-space: pre-wrap; }
+
+/* Scrollbar sync */
+.gv-code::-webkit-scrollbar { width: 6px; height: 6px; }
+.gv-code::-webkit-scrollbar-track { background: transparent; }
+.gv-code::-webkit-scrollbar-thumb { background: var(--border); border-radius: 3px; }
+
+/* Syntax highlight classes */
+.gv-g   { color: #58a6ff; font-weight: 600; }  /* G codes */
+.gv-m   { color: #c678dd; font-weight: 600; }  /* M codes */
+.gv-xyz { color: #98c379; }                     /* coordinates */
+.gv-f   { color: #e5c07b; }                     /* feed / speed */
+.gv-cmt { color: #444c56; font-style: italic; } /* comments */
+.gv-s   { color: #e5c07b; }                     /* spindle S */
+
+/* Line highlight states */
+.gv-line { display: inline-block; width: 100%; padding: 0 2px; border-radius: 2px; }
+.gv-line.highlight { background: rgba(88,166,255,0.08); }   /* cursor / search hit */
+.gv-line.executing { background: rgba(63,185,80,0.15); border-left: 2px solid var(--green); }
+.gv-line.executed  { background: rgba(63,185,80,0.04); color: #4a5260; }
+.gv-line.search-match { background: rgba(210,153,34,0.25); }
+.gv-line.search-current { background: rgba(210,153,34,0.55); }
+
 /* ═══════════════════════ UTILITY ═══════════════════════════════════ */
 [hidden] { display: none !important; }

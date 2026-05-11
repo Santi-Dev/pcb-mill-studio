@@ -29,6 +29,7 @@
     <div class="tab-bar">
       <button class="tab active" data-tab="import">Import</button>
       <button class="tab" data-tab="params">G-code</button>
+      <button class="tab" data-tab="viewer">Viewer</button>
       <button class="tab" data-tab="cnc">CNC</button>
     </div>
 
@@ -73,6 +74,7 @@
               <label>Spindle RPM<input type="number" id="iso-spindle" value="10000" step="500" /></label>
               <div class="btn-group">
                 <button class="btn btn-primary" id="btn-gen-iso">Generate</button>
+                <button class="btn btn-secondary" id="btn-view-iso" disabled>View</button>
                 <button class="btn btn-secondary" id="btn-dl-iso" disabled>Download</button>
                 <button class="btn btn-accent" id="btn-send-iso" disabled>Send to CNC</button>
               </div>
@@ -91,6 +93,7 @@
               <label>Spindle RPM<input type="number" id="drl-spindle" value="10000" step="500" /></label>
               <div class="btn-group">
                 <button class="btn btn-primary" id="btn-gen-drl">Generate</button>
+                <button class="btn btn-secondary" id="btn-view-drl" disabled>View</button>
                 <button class="btn btn-secondary" id="btn-dl-drl" disabled>Download</button>
                 <button class="btn btn-accent" id="btn-send-drl" disabled>Send to CNC</button>
               </div>
@@ -112,6 +115,7 @@
               <label>Spindle RPM<input type="number" id="cut-spindle" value="10000" step="500" /></label>
               <div class="btn-group">
                 <button class="btn btn-primary" id="btn-gen-cut">Generate</button>
+                <button class="btn btn-secondary" id="btn-view-cut" disabled>View</button>
                 <button class="btn btn-secondary" id="btn-dl-cut" disabled>Download</button>
                 <button class="btn btn-accent" id="btn-send-cut" disabled>Send to CNC</button>
               </div>
@@ -119,6 +123,36 @@
           </div>
 
         </div><!-- /accordion -->
+      </section>
+    </div>
+
+    <!-- ── TAB: VIEWER ── -->
+    <div id="tab-viewer" class="tab-content">
+      <section class="panel-section">
+        <h3>G-code Viewer</h3>
+        <div id="viewer-file-select" class="viewer-file-select">
+          <button class="viewer-file-btn active" data-gcode="iso">Isolation</button>
+          <button class="viewer-file-btn" data-gcode="drl">Drilling</button>
+          <button class="viewer-file-btn" data-gcode="cut">Cutout</button>
+          <button class="viewer-file-btn" data-gcode="custom">Custom…</button>
+        </div>
+        <input type="file" id="custom-gcode-input" accept=".gcode,.nc,.tap,.txt" hidden />
+      </section>
+
+      <section class="panel-section viewer-stats-section">
+        <div class="viewer-stats" id="viewer-stats">
+          <div class="stat-item"><span class="stat-label">Lines</span><span class="stat-val" id="stat-lines">—</span></div>
+          <div class="stat-item"><span class="stat-label">Moves</span><span class="stat-val" id="stat-moves">—</span></div>
+          <div class="stat-item"><span class="stat-label">Est. time</span><span class="stat-val" id="stat-time">—</span></div>
+          <div class="stat-item"><span class="stat-label">Distance</span><span class="stat-val" id="stat-dist">—</span></div>
+        </div>
+      </section>
+
+      <section class="panel-section">
+        <div class="viewer-actions">
+          <button class="btn btn-secondary btn-sm" id="viewer-btn-dl">⬇ Download</button>
+          <button class="btn btn-accent btn-sm" id="viewer-btn-send">▶ Send to CNC</button>
+        </div>
       </section>
     </div>
 
@@ -204,6 +238,29 @@
     </div>
     <canvas id="preview-canvas"></canvas>
     <div class="canvas-coords" id="canvas-coords">X: — Y: —</div>
+
+    <!-- G-CODE VIEWER PANEL (shown when Viewer tab is active) -->
+    <div id="gcode-viewer-panel" class="gcode-viewer-panel" style="display:none">
+      <div class="gv-toolbar">
+        <span class="gv-title" id="gv-title">isolation.gcode</span>
+        <div class="gv-toolbar-right">
+          <label class="check-label"><input type="checkbox" id="gv-wrap" /> Wrap</label>
+          <button class="btn btn-sm" id="gv-btn-find">Find</button>
+          <span class="gv-progress-badge" id="gv-exec-badge" style="display:none"></span>
+        </div>
+      </div>
+      <div class="gv-find-bar" id="gv-find-bar" style="display:none">
+        <input type="text" id="gv-find-input" placeholder="Find in G-code…" />
+        <span id="gv-find-count"></span>
+        <button class="btn btn-sm" id="gv-find-prev">▲</button>
+        <button class="btn btn-sm" id="gv-find-next">▼</button>
+        <button class="btn btn-sm" id="gv-find-close">✕</button>
+      </div>
+      <div class="gv-body">
+        <div class="gv-gutter" id="gv-gutter"></div>
+        <pre class="gv-code" id="gv-code" contenteditable="true" spellcheck="false"></pre>
+      </div>
+    </div>
   </main>
 
 </div><!-- /layout -->
@@ -219,6 +276,7 @@
 
 <script src="/static/js/preview.js"></script>
 <script src="/static/js/serial.js"></script>
+<script src="/static/js/gcode_viewer.js"></script>
 <script src="/static/js/app.js"></script>
 </body>
 </html>
