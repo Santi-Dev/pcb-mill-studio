@@ -229,26 +229,43 @@ def _parse_gerber(filepath: Path) -> Tuple[Any, Optional[str]]:
 def _parse_excellon(filepath: Path) -> Tuple[List[Dict], Optional[str]]:
     if not GERBONARA_OK:
         return [], "gerbonara not installed"
-    try:
-        ef = ExcellonFile.open(str(filepath))
-        hits = []
-        for drill in ef.drills():
-            try:
-                # Convert to mm using .converted(MM)
-                d_mm = drill.converted(MM)
-                x = float(d_mm.x)
-                y = float(d_mm.y)
-                diam = float(d_mm.aperture.diameter)
-                if diam > 0:
-                    hits.append({'x': x, 'y': y, 'diameter': diam})
-            except Exception:
-                continue
 
-        err = None if hits else f"No drill hits parsed from {filepath.name}"
-        return hits, err
+    # Try auto-detect first, then fall back to explicit number formats
+    # for files without decimal points (e.g. X5000Y5000 → 0.5000 in 2.4 format)
+    formats_to_try: list = [None, (2, 4), (2, 3), (3, 3), (3, 4)]
+    last_error: Optional[Exception] = None
 
-    except Exception as e:
-        return [], f"Error parsing drill {filepath.name}: {e}"
+    for fmt in formats_to_try:
+        try:
+            if fmt is None:
+                ef = ExcellonFile.open(str(filepath))
+            else:
+                try:
+                    from gerbonara.cam import FileSettings
+                    settings = FileSettings(unit=MM, number_format=fmt)
+                    ef = ExcellonFile.open(str(filepath), settings=settings)
+                except (ImportError, TypeError):
+                    continue
+
+            hits = []
+            for drill in ef.drills():
+                try:
+                    d_mm = drill.converted(MM)
+                    x = float(d_mm.x)
+                    y = float(d_mm.y)
+                    diam = float(d_mm.aperture.diameter)
+                    if diam > 0:
+                        hits.append({'x': x, 'y': y, 'diameter': diam})
+                except Exception:
+                    continue
+
+            if hits:
+                return hits, None
+        except Exception as e:
+            last_error = e
+            continue
+
+    return [], f"Error parsing drill {filepath.name}: {last_error}"
 
 
 # ---------------------------------------------------------------------------

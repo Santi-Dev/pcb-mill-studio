@@ -10,12 +10,26 @@ import serial
 import serial.tools.list_ports
 from fastapi import WebSocket
 
+GRBL_ALARMS = {
+    '1': 'Hard limit triggered — machine forced to stop',
+    '2': 'G-code motion target exceeds machine travel limit',
+    '3': 'Reset while in motion — positions may be lost',
+    '4': 'Probe fail — probe not in expected initial state',
+    '5': 'Probe fail — probe did not contact within travel',
+    '6': 'Homing fail — reset during homing cycle',
+    '7': 'Homing fail — door opened during homing',
+    '8': 'Homing fail — pull-off failed',
+    '9': 'Homing fail — limit switch not found within target',
+}
+
 
 class SerialController:
     def __init__(self):
         self.ser: Optional[serial.Serial] = None
         self.is_connected = False
         self.port: Optional[str] = None
+        self._baud_rate: int = 115200
+        self._intentional_disconnect = False
 
         # WebSocket clients
         self.websockets: Set[WebSocket] = set()
@@ -36,7 +50,12 @@ class SerialController:
 
         # GRBL state
         self.grbl_status = "Disconnected"
+        self._prev_status = "Disconnected"
         self.grbl_position = {'x': 0.0, 'y': 0.0, 'z': 0.0}
+
+        # Probe state
+        self.probe_collecting = False
+        self.probe_points: List[Dict] = []
 
         self._io_thread: Optional[threading.Thread] = None
 
@@ -62,9 +81,10 @@ class SerialController:
             self.ser = serial.Serial(port, baud_rate, timeout=0.1)
             self.is_connected = True
             self.port = port
+            self._baud_rate = baud_rate
+            self._intentional_disconnect = False
             self.grbl_status = "Connecting"
 
-            # Allow GRBL to boot, flush startup message
             time.sleep(2.0)
             self.ser.flushInput()
 
@@ -73,12 +93,13 @@ class SerialController:
 
             self._broadcast_sync({'type': 'connected', 'port': port})
             return True
-        except Exception as e:
+        except Exception:
             self.is_connected = False
             self.grbl_status = "Disconnected"
             return False
 
     def disconnect(self):
+        self._intentional_disconnect = True
         self.is_connected = False
         self.streaming = False
         self.stop_requested = True
@@ -91,7 +112,7 @@ class SerialController:
         self._broadcast_sync({'type': 'disconnected'})
 
     # ------------------------------------------------------------------
-    # Single command (blocking from caller's perspective)
+    # Single command
     # ------------------------------------------------------------------
 
     def send_command(self, command: str) -> str:
@@ -102,6 +123,15 @@ class SerialController:
         self.command_queue.put((command.strip(), event, holder))
         event.wait(timeout=10)
         return holder[0] if holder else "timeout"
+
+    def send_realtime_byte(self, byte_val: int):
+        """Send a GRBL real-time command byte (no newline)."""
+        if not self.is_connected or not self.ser:
+            return
+        try:
+            self.ser.write(bytes([byte_val]))
+        except Exception:
+            pass
 
     # ------------------------------------------------------------------
     # Streaming
@@ -128,7 +158,7 @@ class SerialController:
         self.stream_paused = True
         if self.ser and self.ser.is_open:
             try:
-                self.ser.write(b'!')  # GRBL feed hold
+                self.ser.write(b'!')
             except Exception:
                 pass
 
@@ -136,7 +166,7 @@ class SerialController:
         self.stream_paused = False
         if self.ser and self.ser.is_open:
             try:
-                self.ser.write(b'~')  # GRBL cycle resume
+                self.ser.write(b'~')
             except Exception:
                 pass
 
@@ -146,10 +176,9 @@ class SerialController:
         self.stream_paused = False
         if self.ser and self.ser.is_open:
             try:
-                self.ser.write(b'\x18')  # Ctrl+X — soft reset
+                self.ser.write(b'\x18')  # Ctrl+X soft reset
             except Exception:
                 pass
-        # Drain the queue
         while not self.gcode_queue.empty():
             try:
                 self.gcode_queue.get_nowait()
@@ -193,7 +222,6 @@ class SerialController:
                     try:
                         line = self.gcode_queue.get_nowait()
                         if line is None:
-                            # Done
                             self.streaming = False
                             self._broadcast_sync({'type': 'job_done'})
                         else:
@@ -223,8 +251,33 @@ class SerialController:
         self.grbl_status = "Disconnected"
         self._broadcast_sync({'type': 'disconnected'})
 
+        # Auto-reconnect if not intentional
+        if not self._intentional_disconnect and self.port:
+            self._schedule_reconnect()
+
+    def _schedule_reconnect(self):
+        def _worker():
+            for attempt in range(1, 6):
+                self._broadcast_sync({'type': 'reconnecting', 'attempt': attempt})
+                time.sleep(5.0)
+                if self._intentional_disconnect:
+                    return
+                try:
+                    self.ser = serial.Serial(self.port, self._baud_rate, timeout=0.1)
+                    time.sleep(2.0)
+                    self.ser.flushInput()
+                    self.is_connected = True
+                    self._io_thread = threading.Thread(target=self._io_loop, daemon=True)
+                    self._io_thread.start()
+                    self._broadcast_sync({'type': 'connected', 'port': self.port})
+                    return
+                except Exception:
+                    pass
+            self._broadcast_sync({'type': 'reconnect_failed'})
+
+        threading.Thread(target=_worker, daemon=True).start()
+
     def _send_and_wait(self, cmd: str, timeout: float = 8.0) -> str:
-        """Send a raw command and wait for ok/error response."""
         try:
             self.ser.write((cmd + '\n').encode())
         except Exception as e:
@@ -247,9 +300,36 @@ class SerialController:
 
     def _handle_response(self, line: str):
         """Process one line received from GRBL."""
+        # Status report
         if line.startswith('<') and '>' in line:
             self._parse_status(line)
-            return  # status responses don't count as ok/error
+            return
+
+        # Probe result [PRB:x,y,z:success]
+        if line.startswith('[PRB:'):
+            m = re.match(r'\[PRB:([-\d.]+),([-\d.]+),([-\d.]+):(\d)\]', line)
+            if m:
+                px, py, pz = float(m.group(1)), float(m.group(2)), float(m.group(3))
+                success = m.group(4) == '1'
+                self._broadcast_sync({
+                    'type': 'probe_result',
+                    'x': px, 'y': py, 'z': pz,
+                    'success': success,
+                })
+            self._broadcast_sync({'type': 'response', 'data': line})
+            return
+
+        # ALARM
+        if line.startswith('ALARM:'):
+            code = line.split(':')[1].strip()
+            self.grbl_status = f"Alarm"
+            self._broadcast_sync({
+                'type': 'alarm',
+                'code': code,
+                'message': GRBL_ALARMS.get(code, f'GRBL Alarm {code}'),
+            })
+            self._broadcast_sync({'type': 'response', 'data': line})
+            return
 
         # Broadcast raw line to UI
         self._broadcast_sync({'type': 'response', 'data': line})
@@ -271,7 +351,18 @@ class SerialController:
         try:
             inner = status_str[1:status_str.index('>')]
             parts = inner.split('|')
-            self.grbl_status = parts[0]
+            new_status = parts[0]
+
+            # Detect M0 tool change: transition from Run to Hold while current line has M0
+            if (self._prev_status in ('Run',) and new_status.startswith('Hold')
+                    and self.streaming and 'M0' in self.current_gcode_line.upper()):
+                self._broadcast_sync({
+                    'type': 'tool_change_pause',
+                    'line': self.current_gcode_line,
+                })
+
+            self._prev_status = self.grbl_status
+            self.grbl_status = new_status
 
             for part in parts[1:]:
                 if part.startswith('MPos:') or part.startswith('WPos:'):
@@ -297,12 +388,10 @@ class SerialController:
 
     def add_websocket(self, ws: WebSocket):
         self.websockets.add(ws)
-        # Capture the running event loop from the WebSocket handler
         try:
             self.event_loop = asyncio.get_event_loop()
         except RuntimeError:
             pass
-        # Send current state to the new client
         self._broadcast_sync({
             'type': 'status',
             'status': self.grbl_status,
@@ -313,7 +402,6 @@ class SerialController:
         self.websockets.discard(ws)
 
     def _broadcast_sync(self, data: Dict):
-        """Schedule a broadcast from either the IO thread or the main thread."""
         if not self.websockets:
             return
         loop = self.event_loop
@@ -335,7 +423,6 @@ class SerialController:
     # ------------------------------------------------------------------
 
     def jog(self, axis: str, distance: float, feed: int):
-        """Send a GRBL jog command (v1.1+)."""
         cmd = f"$J=G21G91{axis.upper()}{distance:.3f}F{feed}"
         if self.is_connected:
             try:

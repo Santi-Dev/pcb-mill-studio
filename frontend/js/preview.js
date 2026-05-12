@@ -1,7 +1,8 @@
 /**
  * PCBCanvas — Canvas 2D renderer for PCB layers, toolpaths and CNC machine state.
  * Features: pan/zoom, 3018 Pro bed simulation, real-time tool crosshair,
- *           metric grid, executed-vs-pending toolpath coloring.
+ *           metric grid, executed-vs-pending toolpath coloring,
+ *           height map rainbow visualization, V-bit cutting area.
  */
 class PCBCanvas {
   constructor(canvasEl) {
@@ -16,14 +17,19 @@ class PCBCanvas {
     this.machineW = 300;
     this.machineH = 180;
 
-    // Tool position in WORK coordinates (mm), updated from GRBL status
+    // Tool position in WORK coordinates (mm)
     this.toolX = null;
     this.toolY = null;
     this.toolZ = null;
 
+    // V-bit angle (degrees) — used to draw cutting area circle
+    this.toolAngle = 30;
+
     // Toolpath execution state
-    // executedSegments[tpName] = number of segments already done
     this.executedSegments = {};
+
+    // Height map probe points [{x, y, z}]
+    this.heightMapPoints = [];
 
     // Visibility flags
     this.showMachineBed = true;
@@ -33,19 +39,18 @@ class PCBCanvas {
     this.showOutline    = true;
     this.showToolpath   = true;
     this.showTool       = true;
+    this.showHeightMap  = true;
 
-    // Viewport transform (world mm → canvas px)
+    // Viewport transform
     this.scale = 1;
     this.panX  = 0;
     this.panY  = 0;
 
-    // Pan drag state
     this._dragging  = false;
     this._dragStart = null;
     this._panStart  = null;
 
-    // PCB origin in machine coordinates (set via Zero XYZ)
-    // Default: board is centered on machine
+    // PCB origin in machine coordinates
     this.originMachineX = 0;
     this.originMachineY = 0;
 
@@ -60,6 +65,7 @@ class PCBCanvas {
     if (data.bounds)  this.bounds = data.bounds;
     this.toolpaths        = {};
     this.executedSegments = {};
+    this.heightMapPoints  = [];
     this.fitToView();
     this.render();
   }
@@ -70,7 +76,6 @@ class PCBCanvas {
     this.render();
   }
 
-  /** Called from WebSocket progress messages. */
   setToolPosition(x, y, z) {
     this.toolX = x;
     this.toolY = y;
@@ -78,7 +83,6 @@ class PCBCanvas {
     this.render();
   }
 
-  /** Mark how many path segments of a toolpath layer are "done". */
   setExecutedSegments(tpName, count) {
     this.executedSegments[tpName] = count;
     this.render();
@@ -89,10 +93,14 @@ class PCBCanvas {
     this.render();
   }
 
+  setHeightMap(points) {
+    this.heightMapPoints = points || [];
+    this.render();
+  }
+
   // ── Viewport ──────────────────────────────────────────────────────
 
   fitToView() {
-    // Fit the MACHINE BED into canvas with 40px padding
     const cw = this.canvas.width;
     const ch = this.canvas.height;
     const pad = 48;
@@ -101,7 +109,6 @@ class PCBCanvas {
     const scaleY = (ch - pad) / this.machineH;
     this.scale = Math.min(scaleX, scaleY);
 
-    // Center machine bed in canvas
     this.panX = (cw - this.machineW * this.scale) / 2;
     this.panY = (ch - this.machineH * this.scale) / 2;
     this.render();
@@ -116,7 +123,6 @@ class PCBCanvas {
 
     this.scale = Math.min((cw - pad) / w, (ch - pad) / h);
 
-    // Center board on canvas, accounting for its origin on the machine
     const boardScreenX = this.originMachineX * this.scale;
     const boardScreenY = this.originMachineY * this.scale;
     this.panX = (cw - w * this.scale) / 2 - boardScreenX;
@@ -124,23 +130,20 @@ class PCBCanvas {
     this.render();
   }
 
-  // Machine coordinate (mm) → canvas pixel
-  // Machine origin = machine home (0,0). PCB origin offset by originMachineX/Y
+  // Machine coordinate → canvas pixel
   _mx(x) { return this.panX + x * this.scale; }
   _my(y) { return this.panY + (this.machineH - y) * this.scale; }
 
-  // PCB/work coordinate (mm) → canvas pixel
+  // Work coordinate → canvas pixel
   _wx(x) { return this._mx(x + this.originMachineX); }
   _wy(y) { return this._my(y + this.originMachineY); }
 
-  // Canvas pixel → world mm (work coords)
   worldFromCanvas(px, py) {
     const machX = (px - this.panX) / this.scale;
     const machY = this.machineH - (py - this.panY) / this.scale;
     return { x: machX - this.originMachineX, y: machY - this.originMachineY };
   }
 
-  // Canvas pixel → machine mm
   machineFromCanvas(px, py) {
     return {
       x: (px - this.panX) / this.scale,
@@ -156,29 +159,16 @@ class PCBCanvas {
 
     ctx.clearRect(0, 0, cw, ch);
 
-    // ① Canvas background
     ctx.fillStyle = '#080e08';
     ctx.fillRect(0, 0, cw, ch);
 
-    // ② Machine bed
     if (this.showMachineBed) this._drawMachineBed();
-
-    // ③ Grid (inside bed)
-    if (this.showGrid) this._drawGrid();
-
-    // ④ PCB board area
+    if (this.showGrid)       this._drawGrid();
     this._drawBoardArea();
-
-    // ⑤ PCB layers
     this._drawLayers();
-
-    // ⑥ Toolpaths (executed + pending)
-    if (this.showToolpath) this._drawToolpaths();
-
-    // ⑦ Tool crosshair
+    if (this.showToolpath)  this._drawToolpaths();
+    if (this.showHeightMap && this.heightMapPoints.length) this._drawHeightMap();
     if (this.showTool && this.toolX !== null) this._drawToolCrosshair();
-
-    // ⑧ Axis labels & ruler ticks on bed edge
     this._drawAxisLabels();
   }
 
@@ -190,17 +180,14 @@ class PCBCanvas {
     const w  = this.machineW * this.scale;
     const h  = this.machineH * this.scale;
 
-    // Bed surface
     ctx.fillStyle = '#0e1a0e';
     ctx.fillRect(x0, y0, w, h);
 
-    // Bed border
     ctx.strokeStyle = '#1e3a1e';
     ctx.lineWidth = 2;
     ctx.setLineDash([]);
     ctx.strokeRect(x0, y0, w, h);
 
-    // Machine label
     ctx.fillStyle = '#1e3a1e';
     ctx.font = `bold ${Math.max(10, 12 * this.scale / 2)}px monospace`;
     ctx.textAlign = 'right';
@@ -212,9 +199,7 @@ class PCBCanvas {
 
   _drawGrid() {
     const ctx = this.ctx;
-
-    // Adaptive grid spacing: 1, 5, 10, 25, 50mm depending on zoom
-    const minPx = 20; // minimum pixel spacing between lines
+    const minPx = 20;
     const spacings = [1, 2, 5, 10, 25, 50];
     let spacing = spacings.find(s => s * this.scale >= minPx) || 50;
 
@@ -228,7 +213,6 @@ class PCBCanvas {
 
     const isMajor = v => spacing >= 10 ? v % (spacing * 5) === 0 : v % (spacing * 10) === 0;
 
-    // Vertical lines (X)
     for (let x = 0; x <= this.machineW; x += spacing) {
       const px = this._mx(x);
       ctx.beginPath();
@@ -240,7 +224,6 @@ class PCBCanvas {
       ctx.stroke();
     }
 
-    // Horizontal lines (Y)
     for (let y = 0; y <= this.machineH; y += spacing) {
       const py = this._my(y);
       ctx.beginPath();
@@ -265,11 +248,9 @@ class PCBCanvas {
     const bx = this._wx(this.bounds.minx);
     const by = this._wy(this.bounds.maxy);
 
-    // FR4 board fill
     ctx.fillStyle = '#0f2210';
     ctx.fillRect(bx, by, w, h);
 
-    // Board border
     ctx.strokeStyle = 'rgba(0,255,136,0.3)';
     ctx.lineWidth = 1;
     ctx.setLineDash([4, 4]);
@@ -312,7 +293,7 @@ class PCBCanvas {
 
   _layerVisible(name) {
     if (name.includes('copper') && !this.showCopper) return false;
-    if (name === 'drill'  && !this.showDrills)  return false;
+    if (name === 'drill'   && !this.showDrills)  return false;
     if (name === 'outline' && !this.showOutline) return false;
     return true;
   }
@@ -329,15 +310,12 @@ class PCBCanvas {
 
       paths.forEach((path, i) => {
         if (i < done) {
-          // Executed: bright green
           ctx.strokeStyle = 'rgba(63,185,80,0.85)';
           ctx.setLineDash([]);
         } else if (i === done) {
-          // Currently milling: white
           ctx.strokeStyle = 'rgba(255,255,255,0.95)';
           ctx.setLineDash([]);
         } else {
-          // Pending: original color, dimmed
           const base = tp.color || '#ff44ff';
           ctx.strokeStyle = base + '55';
           ctx.setLineDash([2, 3]);
@@ -349,6 +327,73 @@ class PCBCanvas {
     }
   }
 
+  // ── Height map visualization ──────────────────────────────────────
+
+  _drawHeightMap() {
+    if (!this.heightMapPoints.length) return;
+    const ctx = this.ctx;
+
+    const zValues = this.heightMapPoints.map(p => p.z);
+    const zMin = Math.min(...zValues);
+    const zMax = Math.max(...zValues);
+    const zRange = zMax - zMin || 0.001;
+
+    for (const pt of this.heightMapPoints) {
+      const sx = this._wx(pt.x);
+      const sy = this._wy(pt.y);
+      const t  = (pt.z - zMin) / zRange; // 0=low(blue) 1=high(red)
+
+      const r = Math.round(t * 255);
+      const g = Math.round((1 - Math.abs(t * 2 - 1)) * 200);
+      const b = Math.round((1 - t) * 255);
+      const color = `rgba(${r},${g},${b},0.85)`;
+
+      const radius = Math.max(4, 6 * Math.min(this.scale / 3, 1));
+
+      ctx.beginPath();
+      ctx.arc(sx, sy, radius, 0, Math.PI * 2);
+      ctx.fillStyle = color;
+      ctx.fill();
+      ctx.strokeStyle = 'rgba(255,255,255,0.5)';
+      ctx.lineWidth = 0.8;
+      ctx.stroke();
+
+      if (this.scale > 2) {
+        ctx.fillStyle = '#fff';
+        ctx.font = '9px monospace';
+        ctx.textAlign = 'center';
+        ctx.fillText(`${pt.z.toFixed(2)}`, sx, sy - radius - 2);
+      }
+    }
+
+    // Legend
+    this._drawHeightMapLegend(zMin, zMax);
+  }
+
+  _drawHeightMapLegend(zMin, zMax) {
+    const ctx = this.ctx;
+    const x = 12, y = this.canvas.height - 90;
+    const w = 12, h = 60;
+
+    const grad = ctx.createLinearGradient(0, y, 0, y + h);
+    grad.addColorStop(0, 'rgb(255,100,0)');
+    grad.addColorStop(0.5, 'rgb(0,200,100)');
+    grad.addColorStop(1, 'rgb(0,100,255)');
+
+    ctx.fillStyle = grad;
+    ctx.fillRect(x, y, w, h);
+    ctx.strokeStyle = 'rgba(255,255,255,0.3)';
+    ctx.lineWidth = 0.5;
+    ctx.strokeRect(x, y, w, h);
+
+    ctx.fillStyle = '#aaa';
+    ctx.font = '9px monospace';
+    ctx.textAlign = 'left';
+    ctx.fillText(`+${zMax.toFixed(2)}`, x + w + 4, y + 8);
+    ctx.fillText(`${zMin.toFixed(2)}`, x + w + 4, y + h);
+    ctx.fillText('Z mm', x, y - 4);
+  }
+
   // ── Tool crosshair ────────────────────────────────────────────────
 
   _drawToolCrosshair() {
@@ -356,26 +401,41 @@ class PCBCanvas {
     const sx  = this._wx(this.toolX);
     const sy  = this._wy(this.toolY);
     const sz  = Math.max(14, 20 * Math.min(this.scale / 3, 1));
-
-    // Z-based opacity: tool up → faint, tool down → bright
-    const zOpacity = this.toolZ !== null && this.toolZ < 0 ? 1.0 : 0.6;
+    const cutting = this.toolZ !== null && this.toolZ < 0;
 
     ctx.save();
-    ctx.globalAlpha = zOpacity;
+    ctx.globalAlpha = cutting ? 1.0 : 0.6;
 
-    // Outer circle (tool reach radius indicator)
+    const color = cutting ? '#3fb950' : '#58a6ff';
+
+    // V-bit cutting area circle (radius = depth × tan(angle/2))
+    if (cutting) {
+      const halfAngleRad = (this.toolAngle / 2) * Math.PI / 180;
+      const cutRadius = Math.abs(this.toolZ) * Math.tan(halfAngleRad);
+      const cutRadiusPx = cutRadius * this.scale;
+      if (cutRadiusPx > 1) {
+        ctx.beginPath();
+        ctx.arc(sx, sy, cutRadiusPx, 0, Math.PI * 2);
+        ctx.strokeStyle = 'rgba(63,185,80,0.3)';
+        ctx.lineWidth = 1;
+        ctx.setLineDash([3, 3]);
+        ctx.stroke();
+        ctx.setLineDash([]);
+      }
+    }
+
+    // Outer tool circle
     ctx.beginPath();
     ctx.arc(sx, sy, sz * 0.5, 0, Math.PI * 2);
-    ctx.strokeStyle = this.toolZ < 0 ? '#3fb950' : '#58a6ff';
+    ctx.strokeStyle = color;
     ctx.lineWidth   = 1.5;
     ctx.setLineDash([]);
     ctx.stroke();
 
-    // Crosshair lines
-    ctx.strokeStyle = this.toolZ < 0 ? '#3fb950' : '#58a6ff';
+    // Crosshair lines with gap
+    ctx.strokeStyle = color;
     ctx.lineWidth   = 1;
 
-    // Horizontal
     ctx.beginPath();
     ctx.moveTo(sx - sz, sy);
     ctx.lineTo(sx - sz * 0.6, sy);
@@ -383,7 +443,6 @@ class PCBCanvas {
     ctx.lineTo(sx + sz, sy);
     ctx.stroke();
 
-    // Vertical
     ctx.beginPath();
     ctx.moveTo(sx, sy - sz);
     ctx.lineTo(sx, sy - sz * 0.6);
@@ -394,11 +453,11 @@ class PCBCanvas {
     // Center dot
     ctx.beginPath();
     ctx.arc(sx, sy, 2.5, 0, Math.PI * 2);
-    ctx.fillStyle = this.toolZ < 0 ? '#3fb950' : '#58a6ff';
+    ctx.fillStyle = color;
     ctx.fill();
 
-    // Z-depth label (shown when cutting)
-    if (this.toolZ !== null && this.toolZ < 0) {
+    // Z label when cutting
+    if (cutting) {
       ctx.fillStyle   = '#3fb950';
       ctx.font        = '10px monospace';
       ctx.textAlign   = 'left';
@@ -419,7 +478,6 @@ class PCBCanvas {
     ctx.fillStyle = '#2a4a2a';
     ctx.font      = '10px monospace';
 
-    // X axis ticks (bottom of bed)
     const spacings = [1, 5, 10, 25, 50];
     const minPx = 40;
     const sp    = spacings.find(s => s * this.scale >= minPx) || 50;
@@ -430,7 +488,6 @@ class PCBCanvas {
       ctx.fillText(`${x}`, px, y1 + 14);
     }
 
-    // Y axis ticks (left of bed)
     for (let y = 0; y <= this.machineH; y += sp) {
       const py = this._my(y);
       ctx.textAlign = 'right';
@@ -453,6 +510,17 @@ class PCBCanvas {
       ctx.textAlign   = 'left';
       ctx.fillText('W0,0', ox + 6, oy - 4);
     }
+  }
+
+  // ── Export PNG ────────────────────────────────────────────────────
+
+  exportPNG() {
+    const url = this.canvas.toDataURL('image/png');
+    const a = Object.assign(document.createElement('a'), {
+      href: url,
+      download: 'pcb_preview.png',
+    });
+    a.click();
   }
 
   // ── Draw helpers ──────────────────────────────────────────────────
@@ -522,7 +590,6 @@ class PCBCanvas {
         this.render();
       }
 
-      // Live coordinate readout
       const rect = canvas.getBoundingClientRect();
       const mx = e.clientX - rect.left;
       const my = e.clientY - rect.top;

@@ -6,10 +6,13 @@ const state = {
   isoGcode: null,
   drlGcode: null,
   cutGcode: null,
-  activeGcode: null,       // what will be sent on Start
+  activeGcode: null,
   cncConnected: false,
   jobRunning: false,
   jogStep: 0.1,
+  viewerGcodeKey: null,  // 'iso' | 'drl' | 'cut' | 'custom'
+  probePoints: [],        // collected [{x,y,z}] from height map
+  probeRunning: false,
 };
 
 // ── Init canvas ──────────────────────────────────────────────────────────
@@ -24,9 +27,6 @@ const gcodeViewer = new GcodeViewer({
   statsEl:  document.getElementById('viewer-stats'),
 });
 
-// Track which gcode is active in the viewer
-state.viewerGcodeKey = null;  // 'iso' | 'drl' | 'cut' | 'custom'
-
 // ── Init WebSocket ───────────────────────────────────────────────────────
 const ws = new SerialWS(handleWsMessage);
 ws.connect();
@@ -40,7 +40,6 @@ function log(text, cls = '') {
   line.textContent = `[${new Date().toLocaleTimeString()}] ${text}`;
   el.appendChild(line);
   el.scrollTop = el.scrollHeight;
-  // Limit log length
   while (el.children.length > 500) el.removeChild(el.firstChild);
 }
 
@@ -90,7 +89,6 @@ document.querySelectorAll('.tab').forEach(btn => {
     btn.classList.add('active');
     document.getElementById(`tab-${tabId}`).classList.add('active');
 
-    // Show/hide viewer panel vs canvas
     const viewerPanel = document.getElementById('gcode-viewer-panel');
     const canvas = document.getElementById('preview-canvas');
     const canvasCoords = document.getElementById('canvas-coords');
@@ -98,7 +96,6 @@ document.querySelectorAll('.tab').forEach(btn => {
       viewerPanel.style.display = 'flex';
       canvas.style.display = 'none';
       canvasCoords.style.display = 'none';
-      // Auto-load active gcode if available
       _autoLoadViewer();
     } else {
       viewerPanel.style.display = 'none';
@@ -115,7 +112,6 @@ document.querySelectorAll('.acc-header').forEach(btn => {
     const id = btn.dataset.acc;
     const body = document.getElementById(`acc-${id}`);
     const isOpen = body.classList.contains('open');
-    // Close all
     document.querySelectorAll('.acc-body').forEach(b => b.classList.remove('open'));
     document.querySelectorAll('.acc-header').forEach(h => h.classList.remove('open'));
     if (!isOpen) {
@@ -159,14 +155,11 @@ async function uploadFile(file) {
       data.errors.forEach(e => log('WARN: ' + e, 'warn'));
     }
 
-    // Render preview
     pcbCanvas.setData(data);
 
-    // Show layers section
     document.getElementById('layers-section').style.display = '';
     renderLayersList(data);
 
-    // Update canvas info
     const b = data.bounds;
     const w = (b.maxx - b.minx).toFixed(1);
     const h = (b.maxy - b.miny).toFixed(1);
@@ -174,7 +167,6 @@ async function uploadFile(file) {
     document.getElementById('board-info').textContent =
       `${w} × ${h} mm | ${data.drill_count} holes`;
 
-    // Enable generate buttons (need session)
     document.querySelectorAll('[id^="btn-gen-"]').forEach(b => b.disabled = false);
 
     log(`Loaded ${file.name}: layers=[${data.layers_detected.join(',')}]`, 'info');
@@ -207,7 +199,6 @@ function renderLayersList(data) {
 
 // ── Canvas visibility checkboxes ─────────────────────────────────────────
 
-// Canvas visibility checkboxes
 document.getElementById('chk-bed').addEventListener('change', e => {
   pcbCanvas.showMachineBed = e.target.checked; pcbCanvas.render();
 });
@@ -226,17 +217,22 @@ document.getElementById('chk-outline').addEventListener('change', e => {
 document.getElementById('chk-toolpath').addEventListener('change', e => {
   pcbCanvas.showToolpath = e.target.checked; pcbCanvas.render();
 });
+document.getElementById('chk-hmap').addEventListener('change', e => {
+  pcbCanvas.showHeightMap = e.target.checked; pcbCanvas.render();
+});
 document.getElementById('chk-tool').addEventListener('change', e => {
   pcbCanvas.showTool = e.target.checked; pcbCanvas.render();
 });
 document.getElementById('btn-fit').addEventListener('click', () => pcbCanvas.fitToView());
 document.getElementById('btn-fit-board').addEventListener('click', () => pcbCanvas.fitToBoard());
+document.getElementById('btn-export-png').addEventListener('click', () => pcbCanvas.exportPNG());
 
 // ── G-code generation ─────────────────────────────────────────────────────
 
 function getIsoParams() {
   return {
     session_id: state.sessionId,
+    layer: document.getElementById('iso-layer').value,
     tool_diameter: +document.getElementById('iso-diam').value,
     tool_angle: +document.getElementById('iso-angle').value,
     depth: +document.getElementById('iso-depth').value,
@@ -246,6 +242,7 @@ function getIsoParams() {
     safe_z: +document.getElementById('iso-safe-z').value,
     passes: +document.getElementById('iso-passes').value,
     spindle_speed: +document.getElementById('iso-spindle').value,
+    apply_height_map: document.getElementById('iso-apply-hmap').checked,
   };
 }
 
@@ -281,14 +278,17 @@ async function generateGcode(endpoint, params, gcodeKey, dlBtn, sendBtn, filenam
     state[gcodeKey] = text;
     document.getElementById(dlBtn).disabled = false;
     document.getElementById(sendBtn).disabled = !state.cncConnected;
-    // Enable view button (id pattern: btn-view-iso / btn-view-drl / btn-view-cut)
     const viewBtnId = dlBtn.replace('dl', 'view');
     const viewBtn = document.getElementById(viewBtnId);
     if (viewBtn) viewBtn.disabled = false;
 
+    // Sync V-bit angle to canvas for cutting area visualization
+    if (gcodeKey === 'isoGcode') {
+      pcbCanvas.toolAngle = params.tool_angle || 30;
+    }
+
     log(`${filename} generated (${text.split('\n').length} lines)`, 'ok');
 
-    // Fetch and show toolpaths on canvas
     const tpR = await fetch(`/api/toolpaths/${state.sessionId}`);
     if (tpR.ok) pcbCanvas.setToolpaths(await tpR.json());
 
@@ -312,21 +312,31 @@ document.getElementById('btn-dl-iso').addEventListener('click', () => downloadBl
 document.getElementById('btn-dl-drl').addEventListener('click', () => downloadBlob(state.drlGcode, 'drill.gcode'));
 document.getElementById('btn-dl-cut').addEventListener('click', () => downloadBlob(state.cutGcode, 'cutout.gcode'));
 
-// View buttons — open viewer tab with that gcode
+// View buttons
 document.getElementById('btn-view-iso').addEventListener('click', () => openViewer('iso'));
 document.getElementById('btn-view-drl').addEventListener('click', () => openViewer('drl'));
 document.getElementById('btn-view-cut').addEventListener('click', () => openViewer('cut'));
 
-// Send to CNC buttons
-document.getElementById('btn-send-iso').addEventListener('click', () => { state.activeGcode = state.isoGcode; scheduleJob(); });
-document.getElementById('btn-send-drl').addEventListener('click', () => { state.activeGcode = state.drlGcode; scheduleJob(); });
-document.getElementById('btn-send-cut').addEventListener('click', () => { state.activeGcode = state.cutGcode; scheduleJob(); });
+// Send to CNC buttons — BUG FIX: also set viewerGcodeKey
+document.getElementById('btn-send-iso').addEventListener('click', () => {
+  state.activeGcode = state.isoGcode;
+  state.viewerGcodeKey = 'iso';  // fixed
+  scheduleJob();
+});
+document.getElementById('btn-send-drl').addEventListener('click', () => {
+  state.activeGcode = state.drlGcode;
+  state.viewerGcodeKey = 'drl';  // fixed
+  scheduleJob();
+});
+document.getElementById('btn-send-cut').addEventListener('click', () => {
+  state.activeGcode = state.cutGcode;
+  state.viewerGcodeKey = 'cut';  // fixed
+  scheduleJob();
+});
 
 function scheduleJob() {
   if (!state.activeGcode) return;
-  // Pre-load into viewer so it's ready to track execution
   gcodeViewer.load(state.activeGcode, GCODE_NAMES[state.viewerGcodeKey] || 'gcode.gcode');
-  // Switch to CNC tab
   document.querySelector('.tab[data-tab="cnc"]').click();
   document.getElementById('btn-start').disabled = false;
   log('G-code loaded and ready to send. Press ▶ Start.', 'info');
@@ -367,8 +377,8 @@ document.getElementById('btn-connect').addEventListener('click', async () => {
     document.getElementById('btn-connect').disabled = true;
     document.getElementById('btn-disconnect').disabled = false;
     document.getElementById('btn-start').disabled = !state.activeGcode;
-    document.getElementById('btn-estop').disabled = false;
-    // Enable send buttons if gcode is generated
+    document.getElementById('btn-probe-single').disabled = false;
+    document.getElementById('btn-probe-grid').disabled = false;
     if (state.isoGcode) document.getElementById('btn-send-iso').disabled = false;
     if (state.drlGcode) document.getElementById('btn-send-drl').disabled = false;
     if (state.cutGcode) document.getElementById('btn-send-cut').disabled = false;
@@ -385,6 +395,8 @@ document.getElementById('btn-disconnect').addEventListener('click', async () => 
     log('Disconnected', 'warn');
     document.getElementById('btn-connect').disabled = false;
     document.getElementById('btn-disconnect').disabled = true;
+    document.getElementById('btn-probe-single').disabled = true;
+    document.getElementById('btn-probe-grid').disabled = true;
   } catch (err) {
     log('Disconnect error: ' + err.message, 'error');
   }
@@ -418,12 +430,119 @@ document.getElementById('btn-home').addEventListener('click', () => {
   log('Homing…', 'sent');
 });
 
-
 document.getElementById('btn-unlock').addEventListener('click', () => {
   if (!state.cncConnected) return;
   ws.sendCommand('$X');
   log('Unlock sent', 'sent');
+  document.getElementById('alarm-banner').style.display = 'none';
 });
+
+// ── Z Probe ───────────────────────────────────────────────────────────────
+
+function getProbeParams() {
+  return {
+    session_id: state.sessionId,
+    plate_thickness: +document.getElementById('prb-thickness').value,
+    probe_feed: +document.getElementById('prb-feed').value,
+    max_depth: +document.getElementById('prb-maxdepth').value,
+    safe_z: +document.getElementById('prb-safez').value,
+  };
+}
+
+document.getElementById('btn-probe-single').addEventListener('click', async () => {
+  if (!state.cncConnected) return alert('Connect to CNC first.');
+  try {
+    const r = await apiPost('/api/probe/single', getProbeParams());
+    const gcode = await r.text();
+    state.activeGcode = gcode;
+    state.viewerGcodeKey = null;
+    gcodeViewer.load(gcode, 'probe_z.gcode');
+    ws.startJob(gcode);
+    state.jobRunning = true;
+    state.probeRunning = true;
+    log('Z probe started…', 'info');
+    document.getElementById('progress-bar-wrap').style.display = '';
+  } catch (err) {
+    log('Probe error: ' + err.message, 'error');
+  }
+});
+
+document.getElementById('btn-probe-grid').addEventListener('click', async () => {
+  if (!state.cncConnected) return alert('Connect to CNC first.');
+  if (!state.sessionId) return alert('Upload a Gerber ZIP first.');
+  const p = getProbeParams();
+  const params = {
+    ...p,
+    grid_x: +document.getElementById('prb-grid-x').value,
+    grid_y: +document.getElementById('prb-grid-y').value,
+  };
+  try {
+    const r = await apiPost('/api/probe/grid', params);
+    const gcode = await r.text();
+    state.activeGcode = gcode;
+    state.viewerGcodeKey = null;
+    state.probePoints = [];
+    gcodeViewer.load(gcode, 'height_map.gcode');
+    ws.startJob(gcode);
+    state.jobRunning = true;
+    state.probeRunning = true;
+    updateProbeUI();
+    log(`Height map probe started (${params.grid_x}×${params.grid_y})…`, 'info');
+    document.getElementById('progress-bar-wrap').style.display = '';
+  } catch (err) {
+    log('Height map error: ' + err.message, 'error');
+  }
+});
+
+document.getElementById('btn-probe-clear').addEventListener('click', () => {
+  state.probePoints = [];
+  pcbCanvas.setHeightMap([]);
+  updateProbeUI();
+  log('Probe data cleared', 'info');
+});
+
+document.getElementById('btn-probe-apply').addEventListener('click', async () => {
+  if (!state.sessionId || !state.probePoints.length) return;
+  try {
+    const body = { session_id: state.sessionId, points: state.probePoints };
+    const r = await apiPost('/api/probe/apply', body);
+    const corrected = await r.text();
+    state.isoGcode = corrected;
+    document.getElementById('btn-dl-iso').disabled = false;
+    document.getElementById('btn-send-iso').disabled = !state.cncConnected;
+    document.getElementById('btn-view-iso').disabled = false;
+    log(`Height map applied — isolation G-code corrected (${corrected.split('\n').length} lines)`, 'ok');
+  } catch (err) {
+    log('Apply error: ' + err.message, 'error');
+  }
+});
+
+function updateProbeUI() {
+  const pts = state.probePoints;
+  const el = document.getElementById('probe-result-list');
+  el.innerHTML = '';
+  if (!pts.length) {
+    el.innerHTML = '<span style="color:#444">No probe data</span>';
+    document.getElementById('probe-summary').textContent = '';
+    document.getElementById('btn-probe-apply').disabled = true;
+    return;
+  }
+  for (const p of pts) {
+    const div = document.createElement('div');
+    div.className = p.success === false ? 'prb-err' : 'prb-ok';
+    div.textContent = `X${p.x.toFixed(3)} Y${p.y.toFixed(3)} Z${p.z.toFixed(4)}`;
+    el.appendChild(div);
+  }
+  el.scrollTop = el.scrollHeight;
+  const zs = pts.map(p => p.z);
+  const zMin = Math.min(...zs), zMax = Math.max(...zs);
+  document.getElementById('probe-summary').textContent =
+    `${pts.length} points | Z: ${zMin.toFixed(3)} – ${zMax.toFixed(3)} mm (range ${(zMax-zMin).toFixed(3)})`;
+  document.getElementById('btn-probe-apply').disabled = !state.isoGcode;
+
+  // Update canvas height map visualization
+  pcbCanvas.setHeightMap(pts);
+}
 
 // ── Job control ───────────────────────────────────────────────────────────
 
@@ -455,6 +574,7 @@ document.getElementById('btn-resume').addEventListener('click', () => {
 document.getElementById('btn-estop').addEventListener('click', () => {
   ws.estop();
   state.jobRunning = false;
+  state.probeRunning = false;
   document.getElementById('btn-start').disabled = false;
   document.getElementById('btn-pause').disabled = true;
   document.getElementById('btn-resume').disabled = true;
@@ -463,6 +583,43 @@ document.getElementById('btn-estop').addEventListener('click', () => {
 
 document.getElementById('btn-clear-log').addEventListener('click', () => {
   document.getElementById('serial-log').innerHTML = '';
+});
+
+// ── Alarm banner ──────────────────────────────────────────────────────────
+
+document.getElementById('btn-alarm-unlock').addEventListener('click', () => {
+  if (state.cncConnected) ws.sendCommand('$X');
+  document.getElementById('alarm-banner').style.display = 'none';
+  log('$X Unlock sent', 'sent');
+});
+
+document.getElementById('btn-alarm-dismiss').addEventListener('click', () => {
+  document.getElementById('alarm-banner').style.display = 'none';
+});
+
+// ── Tool change modal ─────────────────────────────────────────────────────
+
+document.getElementById('btn-toolchange-continue').addEventListener('click', () => {
+  document.getElementById('toolchange-modal').style.display = 'none';
+  ws.resume();
+  log('Tool change confirmed — resuming', 'ok');
+});
+
+document.getElementById('btn-toolchange-estop').addEventListener('click', () => {
+  document.getElementById('toolchange-modal').style.display = 'none';
+  ws.estop();
+  log('E-Stop after tool change', 'error');
+});
+
+// ── Macro panel ───────────────────────────────────────────────────────────
+
+document.querySelectorAll('.macro-btn').forEach(btn => {
+  btn.addEventListener('click', () => {
+    if (!state.cncConnected) return;
+    const cmd = btn.dataset.cmd;
+    ws.sendCommand(cmd);
+    log(`Macro: ${cmd}`, 'sent');
+  });
 });
 
 // ── WebSocket message handler ─────────────────────────────────────────────
@@ -482,6 +639,19 @@ function handleWsMessage(type, msg) {
       setStatus('Connected', 'connected');
       break;
 
+    case 'reconnecting':
+      setStatus('Reconnecting…', 'hold');
+      log(`Reconnecting (attempt ${msg.attempt || '?'})…`, 'warn');
+      break;
+
+    case 'reconnect_failed':
+      setStatus('Disconnected', 'disconnected');
+      log('Auto-reconnect failed — reconnect manually', 'error');
+      state.cncConnected = false;
+      document.getElementById('btn-connect').disabled = false;
+      document.getElementById('btn-disconnect').disabled = true;
+      break;
+
     case 'disconnected':
       setStatus('Disconnected', 'disconnected');
       state.cncConnected = false;
@@ -493,9 +663,39 @@ function handleWsMessage(type, msg) {
       setStatus(s, badgeMap[s] || 'idle');
       if (msg.position) {
         setPos(msg.position);
-        // Update tool crosshair on canvas
         pcbCanvas.setToolPosition(msg.position.x, msg.position.y, msg.position.z);
       }
+      break;
+    }
+
+    case 'alarm': {
+      const banner = document.getElementById('alarm-banner');
+      document.getElementById('alarm-msg').textContent =
+        `ALARM:${msg.code} — ${msg.message}`;
+      banner.style.display = 'flex';
+      log(`ALARM:${msg.code} — ${msg.message}`, 'error');
+      // Stop any running job
+      state.jobRunning = false;
+      state.probeRunning = false;
+      document.getElementById('btn-start').disabled = false;
+      document.getElementById('btn-pause').disabled = true;
+      document.getElementById('btn-resume').disabled = true;
+      break;
+    }
+
+    case 'tool_change_pause': {
+      document.getElementById('toolchange-line').textContent = msg.line || 'M0';
+      document.getElementById('toolchange-modal').style.display = 'flex';
+      log('Tool change pause — waiting for confirmation', 'warn');
+      break;
+    }
+
+    case 'probe_result': {
+      if (msg.success !== false) {
+        state.probePoints.push({ x: msg.x, y: msg.y, z: msg.z, success: true });
+      }
+      updateProbeUI();
+      log(`Probe: X${msg.x.toFixed(3)} Y${msg.y.toFixed(3)} Z${msg.z.toFixed(4)} ${msg.success ? '✓' : '✗'}`, msg.success ? 'ok' : 'error');
       break;
     }
 
@@ -504,9 +704,9 @@ function handleWsMessage(type, msg) {
       let cls = 'log-line';
       if (text === 'ok') cls = 'ok';
       else if (text.startsWith('error')) cls = 'error';
-      else if (text.startsWith('<')) cls = 'status';  // status lines — suppress if noisy
+      else if (text.startsWith('<')) cls = 'status';
       else if (text.startsWith('ALARM')) cls = 'error';
-      if (!text.startsWith('<')) log(text, cls);  // skip raw status lines
+      if (!text.startsWith('<')) log(text, cls);
       break;
     }
 
@@ -514,15 +714,12 @@ function handleWsMessage(type, msg) {
       const pct = msg.total > 0 ? (msg.current / msg.total * 100) : 0;
       document.getElementById('progress-fill').style.width = pct.toFixed(1) + '%';
       document.getElementById('progress-label').textContent = `${msg.current} / ${msg.total}`;
-      // Update viewer executing line
-      if (gcodeViewer.rawLines.length > 0) {
+      if (gcodeViewer.rawLines && gcodeViewer.rawLines.length > 0) {
         const idx = _resolveViewerLineIndex(msg.line || '');
         if (idx >= 0 && idx < gcodeViewer.rawLines.length) {
           gcodeViewer.setExecutingLine(idx);
         }
       }
-      // Update toolpath execution coloring on canvas
-      // Rough approximation: map progress ratio to path segments
       const ratio = msg.total > 0 ? msg.current / msg.total : 0;
       for (const [name, tp] of Object.entries(pcbCanvas.toolpaths)) {
         const total = (tp.paths || []).length;
@@ -533,6 +730,7 @@ function handleWsMessage(type, msg) {
 
     case 'job_done':
       state.jobRunning = false;
+      state.probeRunning = false;
       document.getElementById('btn-start').disabled = false;
       document.getElementById('btn-pause').disabled = true;
       document.getElementById('btn-resume').disabled = true;
@@ -548,6 +746,7 @@ function handleWsMessage(type, msg) {
 
     case 'job_stopped':
       state.jobRunning = false;
+      state.probeRunning = false;
       document.getElementById('btn-start').disabled = false;
       document.getElementById('btn-pause').disabled = true;
       document.getElementById('btn-resume').disabled = true;
@@ -564,14 +763,12 @@ function handleWsMessage(type, msg) {
 
 // ── G-code viewer controls ────────────────────────────────────────────────
 
-const GCODE_KEYS = { iso: 'isoGcode', drl: 'drlGcode', cut: 'cutGcode' };
+const GCODE_KEYS  = { iso: 'isoGcode', drl: 'drlGcode', cut: 'cutGcode' };
 const GCODE_NAMES = { iso: 'isolation.gcode', drl: 'drill.gcode', cut: 'cutout.gcode', custom: 'custom.gcode' };
 
 function openViewer(key) {
   state.viewerGcodeKey = key;
-  // Switch to viewer tab
   document.querySelector('.tab[data-tab="viewer"]').click();
-  // Highlight the right file-select button
   document.querySelectorAll('.viewer-file-btn').forEach(b => {
     b.classList.toggle('active', b.dataset.gcode === key);
   });
@@ -583,7 +780,7 @@ function _autoLoadViewer() {
 }
 
 function _loadViewerGcode(key) {
-  if (key === 'custom') return; // handled by file input
+  if (key === 'custom') return;
 
   const stateKey = GCODE_KEYS[key];
   const text = state[stateKey];
@@ -597,7 +794,6 @@ function _loadViewerGcode(key) {
   gcodeViewer.load(text, GCODE_NAMES[key]);
 }
 
-// File-select buttons in viewer sidebar
 document.querySelectorAll('.viewer-file-btn').forEach(btn => {
   btn.addEventListener('click', () => {
     document.querySelectorAll('.viewer-file-btn').forEach(b => b.classList.remove('active'));
@@ -613,7 +809,6 @@ document.querySelectorAll('.viewer-file-btn').forEach(btn => {
   });
 });
 
-// Custom file upload
 document.getElementById('custom-gcode-input').addEventListener('change', (e) => {
   const file = e.target.files[0];
   if (!file) return;
@@ -627,7 +822,6 @@ document.getElementById('custom-gcode-input').addEventListener('change', (e) => 
   reader.readAsText(file);
 });
 
-// Viewer download / send buttons
 document.getElementById('viewer-btn-dl').addEventListener('click', () => {
   const key = state.viewerGcodeKey;
   const text = key === 'custom' ? state.customGcode : state[GCODE_KEYS[key]];
@@ -636,13 +830,11 @@ document.getElementById('viewer-btn-dl').addEventListener('click', () => {
 
 document.getElementById('viewer-btn-send').addEventListener('click', () => {
   const key = state.viewerGcodeKey;
-  const text = gcodeViewer.getText(); // use potentially-edited content
+  const text = gcodeViewer.getText();
   if (!text) return alert('No G-code loaded.');
   if (!state.cncConnected) return alert('Connect to CNC first.');
-  // Store back so Start uses edited version
   if (key && GCODE_KEYS[key]) state[GCODE_KEYS[key]] = text;
   state.activeGcode = text;
-  // Switch to CNC tab
   document.querySelector('.tab[data-tab="cnc"]').click();
   document.getElementById('btn-start').disabled = false;
   log(`G-code from viewer loaded (${text.split('\n').length} lines). Press ▶ Start.`, 'info');
@@ -673,7 +865,6 @@ document.getElementById('gv-find-input').addEventListener('keydown', (e) => {
   if (e.key === 'Escape') document.getElementById('gv-find-close').click();
 });
 
-// ── Word wrap toggle ──────────────────────────────────────────────────────
 document.getElementById('gv-wrap').addEventListener('change', (e) => {
   document.getElementById('gv-code').classList.toggle('wrap', e.target.checked);
 });
@@ -681,28 +872,25 @@ document.getElementById('gv-wrap').addEventListener('change', (e) => {
 // ── Track execution lines in viewer ──────────────────────────────────────
 
 function _resolveViewerLineIndex(gcodeLineText) {
-  // Map the executed gcode line back to line index in viewer
   const lines = gcodeViewer.rawLines;
-  for (let i = gcodeViewer.currentLine + 1; i < lines.length; i++) {
+  if (!lines) return -1;
+  for (let i = (gcodeViewer.currentLine || 0) + 1; i < lines.length; i++) {
     if (lines[i].trim() === gcodeLineText.trim()) return i;
   }
-  return gcodeViewer.currentLine + 1;
+  return (gcodeViewer.currentLine || 0) + 1;
 }
 
 // ── Feed Rate & Spindle Overrides ────────────────────────────────────────
 // GRBL real-time override bytes (v1.1):
-//   0x90 = Feed +10%   0x91 = Feed -10%   0x92 = Feed reset 100%
-//   0x93 = Feed +1%    0x94 = Feed -1%
+//   0x90 = Feed +10%  0x91 = Feed -10%  0x92 = Feed reset
 //   0x99 = Spindle +10%  0x9A = Spindle -10%  0x9B = Spindle reset
-//   0x9C = Spindle +1%   0x9D = Spindle -1%
-// We send via the command channel as raw characters.
 
 let _lastFeedPct    = 100;
 let _lastSpindlePct = 100;
 
 function _sendOverride(byte) {
   if (!state.cncConnected) return;
-  ws.send({ type: 'command', data: String.fromCharCode(byte) });
+  ws.sendRealtime(byte);  // BUG FIX: use sendRealtime (no newline) instead of sendCommand
 }
 
 function _applyFeedOverride(newPct) {
@@ -733,7 +921,7 @@ document.getElementById('ovr-feed-reset').addEventListener('click', () => {
   document.getElementById('ovr-feed').value = 100;
   document.getElementById('ovr-feed-val').textContent = '100%';
   document.getElementById('ovr-feed-val').style.color = 'var(--text)';
-  _sendOverride(0x92); // Feed reset
+  _sendOverride(0x92);
   _lastFeedPct = 100;
 });
 
@@ -749,16 +937,15 @@ document.getElementById('ovr-spindle-reset').addEventListener('click', () => {
   document.getElementById('ovr-spindle').value = 100;
   document.getElementById('ovr-spindle-val').textContent = '100%';
   document.getElementById('ovr-spindle-val').style.color = 'var(--text)';
-  _sendOverride(0x9B); // Spindle reset
+  _sendOverride(0x9B);
   _lastSpindlePct = 100;
 });
 
-// ── Zero XYZ also updates PCB origin position on canvas ───────────────────
+// ── Zero XYZ ──────────────────────────────────────────────────────────────
 
 document.getElementById('btn-zero').addEventListener('click', () => {
   if (!state.cncConnected) return;
   ws.sendCommand('G92 X0 Y0 Z0');
-  // The current machine position becomes the PCB origin
   const pos = { x: pcbCanvas.toolX || 0, y: pcbCanvas.toolY || 0 };
   pcbCanvas.originMachineX = pos.x;
   pcbCanvas.originMachineY = pos.y;
@@ -766,5 +953,6 @@ document.getElementById('btn-zero').addEventListener('click', () => {
   log('Zero XYZ set — PCB origin updated on canvas', 'sent');
 });
 
-// Scan ports on load
+// ── Auto-scan ports on load ──────────────────────────────────────────────
+
 setTimeout(() => document.getElementById('btn-scan-ports').click(), 500);

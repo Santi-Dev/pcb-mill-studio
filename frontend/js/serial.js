@@ -67,6 +67,11 @@ class SerialWS {
     this.send({ type: 'start_job', gcode });
   }
 
+  sendRealtime(byte) {
+    // Send GRBL real-time byte (override, feed hold, etc.) — no newline
+    this.send({ type: 'realtime', byte });
+  }
+
   pause()  { this.send({ type: 'pause'  }); }
   resume() { this.send({ type: 'resume' }); }
   stop()   { this.send({ type: 'stop'   }); }

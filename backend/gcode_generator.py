@@ -1,11 +1,12 @@
+import re
 from datetime import datetime
 from typing import List, Tuple, Dict, Any, Optional
 
-from shapely.geometry import Polygon, MultiPolygon, LinearRing
+from shapely.geometry import Polygon, MultiPolygon, LinearRing, box
 from shapely.ops import unary_union
 
 from backend.gerber_parser import get_session
-from backend.models import IsolationParams, DrillParams, CutoutParams
+from backend.models import IsolationParams, DrillParams, CutoutParams, ProbeParams, HeightMapParams
 
 
 # ---------------------------------------------------------------------------
@@ -44,6 +45,7 @@ def _coords_to_gcode(
     feed_xy: int,
     feed_z: int,
     safe_z: float,
+    height_map: Optional[List[Dict]] = None,
 ) -> List[str]:
     """Mill a closed or open polygon path at given depth."""
     if len(coords) < 2:
@@ -53,14 +55,27 @@ def _coords_to_gcode(
     x0, y0 = coords[0]
     lines.append(f"G0 Z{safe_z:.3f}")
     lines.append(f"G0 X{x0:.4f} Y{y0:.4f}")
-    lines.append(f"G1 Z{depth:.4f} F{feed_z}")
+
+    if height_map:
+        z_off = _idw_interpolate(height_map, x0, y0)
+        lines.append(f"G1 Z{depth + z_off:.4f} F{feed_z}")
+    else:
+        lines.append(f"G1 Z{depth:.4f} F{feed_z}")
 
     for x, y in coords[1:]:
-        lines.append(f"G1 X{x:.4f} Y{y:.4f} F{feed_xy}")
+        if height_map:
+            z_off = _idw_interpolate(height_map, x, y)
+            lines.append(f"G1 X{x:.4f} Y{y:.4f} Z{depth + z_off:.4f} F{feed_xy}")
+        else:
+            lines.append(f"G1 X{x:.4f} Y{y:.4f} F{feed_xy}")
 
     # Close path if not already closed
     if coords[0] != coords[-1]:
-        lines.append(f"G1 X{x0:.4f} Y{y0:.4f} F{feed_xy}")
+        if height_map:
+            z_off = _idw_interpolate(height_map, x0, y0)
+            lines.append(f"G1 X{x0:.4f} Y{y0:.4f} Z{depth + z_off:.4f} F{feed_xy}")
+        else:
+            lines.append(f"G1 X{x0:.4f} Y{y0:.4f} F{feed_xy}")
 
     lines.append(f"G0 Z{safe_z:.3f}")
     return lines
@@ -89,6 +104,60 @@ def _extract_paths(geom) -> List[List[Tuple[float, float]]]:
 
 
 # ---------------------------------------------------------------------------
+# Height map helpers
+# ---------------------------------------------------------------------------
+
+def _idw_interpolate(points: List[Dict], x: float, y: float) -> float:
+    """Inverse-distance-weighted interpolation of Z at (x, y)."""
+    if not points:
+        return 0.0
+    total_w, total_z = 0.0, 0.0
+    for p in points:
+        d2 = (p['x'] - x) ** 2 + (p['y'] - y) ** 2
+        if d2 < 1e-8:
+            return float(p['z'])
+        w = 1.0 / d2
+        total_w += w
+        total_z += w * float(p['z'])
+    return total_z / total_w if total_w > 0 else 0.0
+
+
+def apply_height_map_to_gcode(gcode: str, points: List[Dict]) -> str:
+    """Apply Z surface height correction to a G-code string using probe data."""
+    if not points:
+        return gcode
+
+    result = []
+    curr_x, curr_y = 0.0, 0.0
+
+    for line in gcode.splitlines():
+        stripped = line.strip()
+        if not stripped or stripped.startswith(';'):
+            result.append(line)
+            continue
+
+        x_m = re.search(r'[Xx]([-\d.]+)', line)
+        y_m = re.search(r'[Yy]([-\d.]+)', line)
+        z_m = re.search(r'[Zz]([-\d.]+)', line)
+
+        if x_m:
+            curr_x = float(x_m.group(1))
+        if y_m:
+            curr_y = float(y_m.group(1))
+
+        if z_m:
+            prog_z = float(z_m.group(1))
+            if prog_z < 0:
+                z_off = _idw_interpolate(points, curr_x, curr_y)
+                new_z = prog_z + z_off
+                line = re.sub(r'[Zz][-\d.]+', f'Z{new_z:.4f}', line, count=1)
+
+        result.append(line)
+
+    return '\n'.join(result)
+
+
+# ---------------------------------------------------------------------------
 # Isolation routing
 # ---------------------------------------------------------------------------
 
@@ -97,14 +166,22 @@ def generate_isolation(params: IsolationParams) -> Optional[str]:
     if not session:
         return None
 
-    copper = session['geometries'].get('copper_front')
+    copper = session['geometries'].get(params.layer or 'copper_front')
     if copper is None or copper.is_empty:
-        return None
+        # Try alternate layer name
+        copper = session['geometries'].get('copper_front')
+        if copper is None or copper.is_empty:
+            return None
 
     tool_radius = params.tool_diameter / 2.0
     cut_depth = -abs(params.depth)
 
-    lines = _header(params.spindle_speed, "Isolation Routing")
+    # Load stored height map if apply_height_map is set
+    height_map = None
+    if params.apply_height_map:
+        height_map = session.get('height_map_points')
+
+    lines = _header(params.spindle_speed, f"Isolation Routing ({params.layer or 'copper_front'})")
 
     for pass_num in range(1, params.passes + 1):
         offset_dist = tool_radius * pass_num
@@ -119,11 +196,15 @@ def generate_isolation(params: IsolationParams) -> Optional[str]:
         for path in _extract_paths(isolation_zone):
             lines.extend(_coords_to_gcode(
                 path, cut_depth,
-                params.feed_xy, params.feed_z, params.safe_z
+                params.feed_xy, params.feed_z, params.safe_z,
+                height_map=height_map,
             ))
 
     lines.extend(_footer(params.safe_z))
     gcode = "\n".join(lines)
+
+    # Store generated gcode in session for height map apply
+    session.setdefault('generated', {})['isolation'] = gcode
 
     # Build preview toolpath data
     preview_paths = []
@@ -185,7 +266,9 @@ def generate_drill(params: DrillParams) -> Optional[str]:
             lines.append(f"G0 Z{params.safe_z:.3f}")
 
     lines.extend(_footer(params.safe_z))
-    return "\n".join(lines)
+    gcode = "\n".join(lines)
+    session.setdefault('generated', {})['drill'] = gcode
+    return gcode
 
 
 # ---------------------------------------------------------------------------
@@ -199,17 +282,14 @@ def generate_cutout(params: CutoutParams) -> Optional[str]:
 
     outline = session['geometries'].get('outline')
     if outline is None or outline.is_empty:
-        # Fall back to bounding box of all geometry
         all_geoms = [g for g in session['geometries'].values()
                      if g is not None and not g.is_empty]
         if not all_geoms:
             return None
         combined = unary_union(all_geoms)
         bounds = combined.bounds
-        from shapely.geometry import box
         outline = box(*bounds)
 
-    # Offset outline outward by half tool diameter so tool center follows edge
     tool_radius = params.tool_diameter / 2.0
     cut_outline = outline.buffer(tool_radius, resolution=32)
 
@@ -235,7 +315,6 @@ def generate_cutout(params: CutoutParams) -> Optional[str]:
     lines.extend(_footer(params.safe_z))
     gcode = "\n".join(lines)
 
-    # Store preview toolpath
     preview_paths = []
     for path in _extract_paths(cut_outline):
         preview_paths.append([[round(x, 4), round(y, 4)] for x, y in path])
@@ -244,12 +323,88 @@ def generate_cutout(params: CutoutParams) -> Optional[str]:
         'color': '#ff8800',
         'paths': preview_paths,
     }
-
+    session.setdefault('generated', {})['cutout'] = gcode
     return gcode
 
+
+# ---------------------------------------------------------------------------
+# Z Probe G-code
+# ---------------------------------------------------------------------------
+
+def generate_probe_single(params: ProbeParams) -> str:
+    lines = [
+        "; PCB Mill Studio — Z Probe (single point)",
+        "G21 G90 G94",
+        f"; Touch plate thickness: {params.plate_thickness}mm",
+        f"G38.2 Z-{abs(params.max_depth):.3f} F{params.probe_feed}  ; probe toward bed",
+        f"G92 Z{params.plate_thickness:.4f}  ; set Z=plate_thickness at contact",
+        f"G0 Z{params.safe_z:.3f}  ; lift",
+        "M30",
+    ]
+    return '\n'.join(lines)
+
+
+def generate_probe_grid(params: HeightMapParams) -> Optional[str]:
+    from backend.gerber_parser import get_session as _gs
+    session = _gs(params.session_id)
+    if not session:
+        return None
+
+    bounds = session.get('bounds', {})
+    min_x = bounds.get('minx', 0.0)
+    min_y = bounds.get('miny', 0.0)
+    max_x = bounds.get('maxx', 50.0)
+    max_y = bounds.get('maxy', 50.0)
+
+    gx = max(params.grid_x, 1)
+    gy = max(params.grid_y, 1)
+
+    xs = [min_x + (max_x - min_x) * i / (gx - 1) for i in range(gx)] if gx > 1 else [(min_x + max_x) / 2]
+    ys = [min_y + (max_y - min_y) * j / (gy - 1) for j in range(gy)] if gy > 1 else [(min_y + max_y) / 2]
+
+    lines = [
+        f"; PCB Mill Studio — Height Map Probe {gx}x{gy} ({gx * gy} points)",
+        "G21 G90 G94",
+        f"; Board: X{min_x:.1f}-{max_x:.1f} Y{min_y:.1f}-{max_y:.1f}",
+        f"G0 Z{params.safe_z:.3f}",
+    ]
+
+    for j, y in enumerate(ys):
+        row = xs if j % 2 == 0 else list(reversed(xs))
+        for x in row:
+            lines.append(f"G0 X{x:.3f} Y{y:.3f}  ; move to probe point")
+            lines.append(f"G38.2 Z-{abs(params.max_depth):.3f} F{params.probe_feed}")
+            lines.append(f"G0 Z{params.safe_z:.3f}")
+
+    lines.append("M30")
+    return '\n'.join(lines)
+
+
+# ---------------------------------------------------------------------------
+# Toolpath / session accessors
+# ---------------------------------------------------------------------------
 
 def get_toolpaths(session_id: str) -> Dict:
     session = get_session(session_id)
     if not session:
         return {}
     return session.get('toolpaths', {})
+
+
+def store_height_map(session_id: str, points: List[Dict]) -> bool:
+    session = get_session(session_id)
+    if not session:
+        return False
+    session['height_map_points'] = points
+    return True
+
+
+def apply_height_map_endpoint(session_id: str, gcode_key: str, points: List[Dict]) -> Optional[str]:
+    """Apply height map to a previously generated gcode stored in session."""
+    session = get_session(session_id)
+    if not session:
+        return None
+    gcode = session.get('generated', {}).get(gcode_key)
+    if not gcode:
+        return None
+    return apply_height_map_to_gcode(gcode, points)

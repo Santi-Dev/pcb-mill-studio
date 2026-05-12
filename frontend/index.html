@@ -8,6 +8,28 @@
 </head>
 <body>
 
+<!-- ═══════════════════════ ALARM BANNER ══ -->
+<div id="alarm-banner" class="alarm-banner" style="display:none">
+  <span class="alarm-icon">⚠️</span>
+  <span class="alarm-msg" id="alarm-msg">ALARM</span>
+  <button class="btn btn-sm btn-warning" id="btn-alarm-unlock">$X Unlock</button>
+  <button class="btn btn-sm" id="btn-alarm-dismiss">✕</button>
+</div>
+
+<!-- ═══════════════════════ TOOL CHANGE MODAL ══ -->
+<div id="toolchange-modal" class="modal-overlay" style="display:none">
+  <div class="modal-box">
+    <div class="modal-icon">🔧</div>
+    <div class="modal-title">Tool Change Required</div>
+    <div class="modal-body">Machine paused at <strong>M0</strong>. Install the next tool, then click Continue.</div>
+    <div class="modal-code" id="toolchange-line"></div>
+    <div class="modal-actions">
+      <button class="btn btn-success" id="btn-toolchange-continue">▶ Continue</button>
+      <button class="btn btn-danger"  id="btn-toolchange-estop">⛔ E-Stop</button>
+    </div>
+  </div>
+</div>
+
 <!-- ═══════════════════════════════════════════════════════ HEADER ══ -->
 <header class="app-header">
   <div class="app-title">
@@ -63,6 +85,12 @@
               Isolation Routing <span class="acc-arrow">▶</span>
             </button>
             <div class="acc-body" id="acc-isolation">
+              <label>Layer
+                <select id="iso-layer" class="select-input" style="width:120px">
+                  <option value="copper_front">Front (GTL)</option>
+                  <option value="copper_back">Back (GBL)</option>
+                </select>
+              </label>
               <label>Tool tip ⌀ (mm)<input type="number" id="iso-diam" value="0.1" step="0.01" min="0.01" /></label>
               <label>V-bit angle (°)<input type="number" id="iso-angle" value="30" step="5" min="10" max="90" /></label>
               <label>Cut depth (mm)<input type="number" id="iso-depth" value="0.1" step="0.01" min="0.01" /></label>
@@ -72,6 +100,9 @@
               <label>Safe Z (mm)<input type="number" id="iso-safe-z" value="2" step="0.5" /></label>
               <label>Passes<input type="number" id="iso-passes" value="1" step="1" min="1" max="5" /></label>
               <label>Spindle RPM<input type="number" id="iso-spindle" value="10000" step="500" /></label>
+              <label class="hmap-label">Apply height map
+                <input type="checkbox" id="iso-apply-hmap" />
+              </label>
               <div class="btn-group">
                 <button class="btn btn-primary" id="btn-gen-iso">Generate</button>
                 <button class="btn btn-secondary" id="btn-view-iso" disabled>View</button>
@@ -204,6 +235,29 @@
         </div>
       </section>
 
+      <!-- Z PROBE -->
+      <section class="panel-section">
+        <h3>Z Probe / Height Map</h3>
+        <label>Plate thickness (mm)<input type="number" id="prb-thickness" value="1.524" step="0.001" /></label>
+        <label>Probe feed (mm/min)<input type="number" id="prb-feed" value="20" step="5" /></label>
+        <label>Max depth (mm)<input type="number" id="prb-maxdepth" value="5" step="0.5" /></label>
+        <label>Safe Z (mm)<input type="number" id="prb-safez" value="2" step="0.5" /></label>
+        <div class="btn-group">
+          <button class="btn btn-primary btn-sm" id="btn-probe-single" disabled>Probe Z</button>
+        </div>
+        <div style="margin-top:12px">
+          <label>Grid X points<input type="number" id="prb-grid-x" value="5" step="1" min="2" max="10" /></label>
+          <label>Grid Y points<input type="number" id="prb-grid-y" value="5" step="1" min="2" max="10" /></label>
+          <div class="btn-group">
+            <button class="btn btn-primary btn-sm" id="btn-probe-grid" disabled>Run Height Map</button>
+            <button class="btn btn-secondary btn-sm" id="btn-probe-clear">Clear</button>
+            <button class="btn btn-accent btn-sm" id="btn-probe-apply" disabled>Apply to Isolation</button>
+          </div>
+        </div>
+        <div class="probe-result-list" id="probe-result-list"><span style="color:#444">No probe data</span></div>
+        <div class="probe-summary" id="probe-summary"></div>
+      </section>
+
       <section class="panel-section">
         <h3>Job Control</h3>
         <div id="progress-bar-wrap" style="display:none">
@@ -237,6 +291,20 @@
         <div class="override-hint">GRBL real-time overrides — active during job</div>
       </section>
 
+      <section class="panel-section">
+        <h3>Macros</h3>
+        <div class="macro-grid" id="macro-grid">
+          <button class="macro-btn" data-cmd="$I">$I Info</button>
+          <button class="macro-btn" data-cmd="$$">$$ Settings</button>
+          <button class="macro-btn" data-cmd="$#">$# Offsets</button>
+          <button class="macro-btn" data-cmd="$G">$G G-state</button>
+          <button class="macro-btn" data-cmd="G28">G28 Home</button>
+          <button class="macro-btn" data-cmd="G0 Z5">Safe Z5</button>
+          <button class="macro-btn" data-cmd="G0 X0 Y0">Goto X0Y0</button>
+          <button class="macro-btn" data-cmd="M5">M5 Off</button>
+        </div>
+      </section>
+
     </div><!-- /tab-cnc -->
 
   </aside><!-- /sidebar -->
@@ -248,12 +316,14 @@
       <div class="canvas-controls">
         <button class="btn btn-sm" id="btn-fit">Fit Bed</button>
         <button class="btn btn-sm" id="btn-fit-board">Fit Board</button>
+        <button class="btn btn-sm" id="btn-export-png">⬇ PNG</button>
         <label class="check-label"><input type="checkbox" id="chk-bed" checked /> Cama</label>
         <label class="check-label"><input type="checkbox" id="chk-grid" checked /> Grid</label>
         <label class="check-label"><input type="checkbox" id="chk-copper" checked /> Copper</label>
         <label class="check-label"><input type="checkbox" id="chk-drills" checked /> Drills</label>
         <label class="check-label"><input type="checkbox" id="chk-outline" checked /> Outline</label>
         <label class="check-label"><input type="checkbox" id="chk-toolpath" checked /> Toolpath</label>
+        <label class="check-label"><input type="checkbox" id="chk-hmap" checked /> HMap</label>
         <label class="check-label"><input type="checkbox" id="chk-tool" checked /> Tool</label>
       </div>
     </div>

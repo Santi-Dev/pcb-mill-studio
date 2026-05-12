@@ -10,11 +10,17 @@ from fastapi.responses import FileResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 
 from backend.gerber_parser import process_zip, get_session
-from backend.gcode_generator import generate_isolation, generate_drill, generate_cutout, get_toolpaths
+from backend.gcode_generator import (
+    generate_isolation, generate_drill, generate_cutout, get_toolpaths,
+    generate_probe_single, generate_probe_grid,
+    apply_height_map_endpoint, store_height_map,
+)
 from backend.serial_controller import SerialController
 from backend.models import (
     IsolationParams, DrillParams, CutoutParams,
+    ProbeParams, HeightMapParams, HeightMapData,
     SerialConnectRequest, SerialCommandRequest, StreamGcodeRequest,
+    RealtimeByteRequest,
 )
 
 app = FastAPI(title="PCB Mill Studio", version="1.0.0")
@@ -24,7 +30,6 @@ UPLOAD_DIR.mkdir(exist_ok=True)
 
 serial_ctrl = SerialController()
 
-# Serve frontend static files
 app.mount("/static", StaticFiles(directory="frontend"), name="static")
 
 
@@ -67,7 +72,7 @@ async def api_generate_isolation(params: IsolationParams):
 
     gcode = generate_isolation(params)
     if gcode is None:
-        raise HTTPException(status_code=422, detail="No copper front layer found in session")
+        raise HTTPException(status_code=422, detail="No copper layer found in session")
 
     return Response(
         content=gcode,
@@ -116,6 +121,59 @@ async def api_toolpaths(session_id: str):
 
 
 # ---------------------------------------------------------------------------
+# Probe G-code
+# ---------------------------------------------------------------------------
+
+@app.post("/api/probe/single")
+async def api_probe_single(params: ProbeParams):
+    gcode = generate_probe_single(params)
+    return Response(
+        content=gcode,
+        media_type="text/plain",
+        headers={"Content-Disposition": "attachment; filename=probe_z.gcode"},
+    )
+
+
+@app.post("/api/probe/grid")
+async def api_probe_grid(params: HeightMapParams):
+    session = get_session(params.session_id)
+    if not session:
+        raise HTTPException(status_code=404, detail="Session not found")
+
+    gcode = generate_probe_grid(params)
+    if gcode is None:
+        raise HTTPException(status_code=422, detail="Session not found")
+
+    return Response(
+        content=gcode,
+        media_type="text/plain",
+        headers={"Content-Disposition": "attachment; filename=height_map.gcode"},
+    )
+
+
+@app.post("/api/probe/store")
+async def api_probe_store(data: HeightMapData):
+    session = get_session(data.session_id)
+    if not session:
+        raise HTTPException(status_code=404, detail="Session not found")
+    store_height_map(data.session_id, data.points)
+    return {"stored": len(data.points)}
+
+
+@app.post("/api/probe/apply")
+async def api_probe_apply(data: HeightMapData):
+    """Apply stored height map to isolation G-code and return corrected version."""
+    result = apply_height_map_endpoint(data.session_id, 'isolation', data.points)
+    if result is None:
+        raise HTTPException(status_code=404, detail="No isolation G-code generated yet")
+    return Response(
+        content=result,
+        media_type="text/plain",
+        headers={"Content-Disposition": "attachment; filename=isolation_leveled.gcode"},
+    )
+
+
+# ---------------------------------------------------------------------------
 # Serial / CNC control
 # ---------------------------------------------------------------------------
 
@@ -146,6 +204,15 @@ async def send_command(req: SerialCommandRequest):
     return {"response": response}
 
 
+@app.post("/api/serial/realtime")
+async def send_realtime(req: RealtimeByteRequest):
+    """Send a GRBL real-time control byte (override, feed hold, etc.)."""
+    if not serial_ctrl.is_connected:
+        raise HTTPException(status_code=400, detail="Not connected to CNC")
+    serial_ctrl.send_realtime_byte(req.byte)
+    return {"ok": True}
+
+
 @app.post("/api/serial/jog")
 async def jog(axis: str, distance: float, feed: int = 500):
     if not serial_ctrl.is_connected:
@@ -174,8 +241,13 @@ async def websocket_serial(websocket: WebSocket):
             msg_type = msg.get("type", "")
 
             if msg_type == "command":
-                # Immediate GRBL command
                 serial_ctrl.send_command(msg.get("data", ""))
+
+            elif msg_type == "realtime":
+                # Real-time byte sent as raw byte (no newline)
+                byte_val = msg.get("byte")
+                if byte_val is not None:
+                    serial_ctrl.send_realtime_byte(int(byte_val))
 
             elif msg_type == "jog":
                 serial_ctrl.jog(msg["axis"], msg["distance"], msg.get("feed", 500))
