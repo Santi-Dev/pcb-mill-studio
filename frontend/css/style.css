@@ -446,6 +446,30 @@ label input[type="number"]:focus {
 .log-line.status  { color: #555; }
 .log-line.info    { color: var(--text); }
 
+/* ═══════════════════ OVERRIDE SLIDERS ══════════════════════════════ */
+.override-row {
+  display: flex; align-items: center; gap: 8px;
+  margin-bottom: 10px;
+}
+.override-label {
+  font-size: 11px; color: var(--text-muted);
+  width: 50px; flex-shrink: 0;
+}
+.override-slider {
+  flex: 1;
+  accent-color: var(--accent);
+  height: 4px; cursor: pointer;
+}
+.override-val {
+  font-family: var(--font-mono); font-size: 12px;
+  width: 38px; text-align: right; flex-shrink: 0;
+  color: var(--text);
+}
+.override-hint {
+  font-size: 10px; color: #444c56;
+  margin-top: 2px; line-height: 1.4;
+}
+
 /* ═══════════════════ VIEWER TAB SIDEBAR ════════════════════════════ */
 .viewer-file-select {
   display: flex; gap: 4px; flex-wrap: wrap;

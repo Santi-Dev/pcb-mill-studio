@@ -207,6 +207,13 @@ function renderLayersList(data) {
 
 // ── Canvas visibility checkboxes ─────────────────────────────────────────
 
+// Canvas visibility checkboxes
+document.getElementById('chk-bed').addEventListener('change', e => {
+  pcbCanvas.showMachineBed = e.target.checked; pcbCanvas.render();
+});
+document.getElementById('chk-grid').addEventListener('change', e => {
+  pcbCanvas.showGrid = e.target.checked; pcbCanvas.render();
+});
 document.getElementById('chk-copper').addEventListener('change', e => {
   pcbCanvas.showCopper = e.target.checked; pcbCanvas.render();
 });
@@ -219,7 +226,11 @@ document.getElementById('chk-outline').addEventListener('change', e => {
 document.getElementById('chk-toolpath').addEventListener('change', e => {
   pcbCanvas.showToolpath = e.target.checked; pcbCanvas.render();
 });
+document.getElementById('chk-tool').addEventListener('change', e => {
+  pcbCanvas.showTool = e.target.checked; pcbCanvas.render();
+});
 document.getElementById('btn-fit').addEventListener('click', () => pcbCanvas.fitToView());
+document.getElementById('btn-fit-board').addEventListener('click', () => pcbCanvas.fitToBoard());
 
 // ── G-code generation ─────────────────────────────────────────────────────
 
@@ -407,11 +418,6 @@ document.getElementById('btn-home').addEventListener('click', () => {
   log('Homing…', 'sent');
 });
 
-document.getElementById('btn-zero').addEventListener('click', () => {
-  if (!state.cncConnected) return;
-  ws.sendCommand('G92 X0 Y0 Z0');
-  log('Zero XYZ set', 'sent');
-});
 
 document.getElementById('btn-unlock').addEventListener('click', () => {
   if (!state.cncConnected) return;
@@ -485,7 +491,11 @@ function handleWsMessage(type, msg) {
       const s = msg.status || 'Unknown';
       const badgeMap = { Idle: 'connected', Run: 'run', Hold: 'hold', Alarm: 'alarm', Home: 'hold' };
       setStatus(s, badgeMap[s] || 'idle');
-      if (msg.position) setPos(msg.position);
+      if (msg.position) {
+        setPos(msg.position);
+        // Update tool crosshair on canvas
+        pcbCanvas.setToolPosition(msg.position.x, msg.position.y, msg.position.z);
+      }
       break;
     }
 
@@ -511,6 +521,13 @@ function handleWsMessage(type, msg) {
           gcodeViewer.setExecutingLine(idx);
         }
       }
+      // Update toolpath execution coloring on canvas
+      // Rough approximation: map progress ratio to path segments
+      const ratio = msg.total > 0 ? msg.current / msg.total : 0;
+      for (const [name, tp] of Object.entries(pcbCanvas.toolpaths)) {
+        const total = (tp.paths || []).length;
+        pcbCanvas.setExecutedSegments(name, Math.floor(ratio * total));
+      }
       break;
     }
 
@@ -521,6 +538,7 @@ function handleWsMessage(type, msg) {
       document.getElementById('btn-resume').disabled = true;
       document.getElementById('progress-fill').style.width = '100%';
       gcodeViewer.resetExecution();
+      pcbCanvas.resetExecution();
       log('Job complete ✓', 'ok');
       break;
 
@@ -534,6 +552,7 @@ function handleWsMessage(type, msg) {
       document.getElementById('btn-pause').disabled = true;
       document.getElementById('btn-resume').disabled = true;
       gcodeViewer.resetExecution();
+      pcbCanvas.resetExecution();
       log('Job stopped', 'warn');
       break;
 
@@ -669,6 +688,83 @@ function _resolveViewerLineIndex(gcodeLineText) {
   }
   return gcodeViewer.currentLine + 1;
 }
+
+// ── Feed Rate & Spindle Overrides ────────────────────────────────────────
+// GRBL real-time override bytes (v1.1):
+//   0x90 = Feed +10%   0x91 = Feed -10%   0x92 = Feed reset 100%
+//   0x93 = Feed +1%    0x94 = Feed -1%
+//   0x99 = Spindle +10%  0x9A = Spindle -10%  0x9B = Spindle reset
+//   0x9C = Spindle +1%   0x9D = Spindle -1%
+// We send via the command channel as raw characters.
+
+let _lastFeedPct    = 100;
+let _lastSpindlePct = 100;
+
+function _sendOverride(byte) {
+  if (!state.cncConnected) return;
+  ws.send({ type: 'command', data: String.fromCharCode(byte) });
+}
+
+function _applyFeedOverride(newPct) {
+  const delta = newPct - _lastFeedPct;
+  const steps10 = Math.round(delta / 10);
+  const byte = steps10 > 0 ? 0x90 : 0x91;
+  for (let i = 0; i < Math.abs(steps10); i++) _sendOverride(byte);
+  _lastFeedPct = newPct;
+}
+
+function _applySpindleOverride(newPct) {
+  const delta = newPct - _lastSpindlePct;
+  const steps10 = Math.round(delta / 10);
+  const byte = steps10 > 0 ? 0x99 : 0x9A;
+  for (let i = 0; i < Math.abs(steps10); i++) _sendOverride(byte);
+  _lastSpindlePct = newPct;
+}
+
+document.getElementById('ovr-feed').addEventListener('input', (e) => {
+  const pct = +e.target.value;
+  document.getElementById('ovr-feed-val').textContent = `${pct}%`;
+  document.getElementById('ovr-feed-val').style.color = pct !== 100 ? 'var(--yellow)' : 'var(--text)';
+});
+document.getElementById('ovr-feed').addEventListener('change', (e) => {
+  _applyFeedOverride(+e.target.value);
+});
+document.getElementById('ovr-feed-reset').addEventListener('click', () => {
+  document.getElementById('ovr-feed').value = 100;
+  document.getElementById('ovr-feed-val').textContent = '100%';
+  document.getElementById('ovr-feed-val').style.color = 'var(--text)';
+  _sendOverride(0x92); // Feed reset
+  _lastFeedPct = 100;
+});
+
+document.getElementById('ovr-spindle').addEventListener('input', (e) => {
+  const pct = +e.target.value;
+  document.getElementById('ovr-spindle-val').textContent = `${pct}%`;
+  document.getElementById('ovr-spindle-val').style.color = pct !== 100 ? 'var(--yellow)' : 'var(--text)';
+});
+document.getElementById('ovr-spindle').addEventListener('change', (e) => {
+  _applySpindleOverride(+e.target.value);
+});
+document.getElementById('ovr-spindle-reset').addEventListener('click', () => {
+  document.getElementById('ovr-spindle').value = 100;
+  document.getElementById('ovr-spindle-val').textContent = '100%';
+  document.getElementById('ovr-spindle-val').style.color = 'var(--text)';
+  _sendOverride(0x9B); // Spindle reset
+  _lastSpindlePct = 100;
+});
+
+// ── Zero XYZ also updates PCB origin position on canvas ───────────────────
+
+document.getElementById('btn-zero').addEventListener('click', () => {
+  if (!state.cncConnected) return;
+  ws.sendCommand('G92 X0 Y0 Z0');
+  // The current machine position becomes the PCB origin
+  const pos = { x: pcbCanvas.toolX || 0, y: pcbCanvas.toolY || 0 };
+  pcbCanvas.originMachineX = pos.x;
+  pcbCanvas.originMachineY = pos.y;
+  pcbCanvas.render();
+  log('Zero XYZ set — PCB origin updated on canvas', 'sent');
+});
 
 // Scan ports on load
 setTimeout(() => document.getElementById('btn-scan-ports').click(), 500);

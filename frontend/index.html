@@ -220,6 +220,23 @@
         </div>
       </section>
 
+      <section class="panel-section">
+        <h3>Overrides</h3>
+        <div class="override-row">
+          <span class="override-label">Feed</span>
+          <input type="range" id="ovr-feed" min="10" max="200" value="100" step="10" class="override-slider" />
+          <span class="override-val" id="ovr-feed-val">100%</span>
+          <button class="btn btn-sm" id="ovr-feed-reset">↺</button>
+        </div>
+        <div class="override-row">
+          <span class="override-label">Spindle</span>
+          <input type="range" id="ovr-spindle" min="0" max="200" value="100" step="10" class="override-slider" />
+          <span class="override-val" id="ovr-spindle-val">100%</span>
+          <button class="btn btn-sm" id="ovr-spindle-reset">↺</button>
+        </div>
+        <div class="override-hint">GRBL real-time overrides — active during job</div>
+      </section>
+
     </div><!-- /tab-cnc -->
 
   </aside><!-- /sidebar -->
@@ -229,11 +246,15 @@
     <div class="canvas-toolbar">
       <span class="canvas-label" id="canvas-info">No PCB loaded</span>
       <div class="canvas-controls">
-        <button class="btn btn-sm" id="btn-fit">Fit</button>
+        <button class="btn btn-sm" id="btn-fit">Fit Bed</button>
+        <button class="btn btn-sm" id="btn-fit-board">Fit Board</button>
+        <label class="check-label"><input type="checkbox" id="chk-bed" checked /> Cama</label>
+        <label class="check-label"><input type="checkbox" id="chk-grid" checked /> Grid</label>
         <label class="check-label"><input type="checkbox" id="chk-copper" checked /> Copper</label>
         <label class="check-label"><input type="checkbox" id="chk-drills" checked /> Drills</label>
         <label class="check-label"><input type="checkbox" id="chk-outline" checked /> Outline</label>
         <label class="check-label"><input type="checkbox" id="chk-toolpath" checked /> Toolpath</label>
+        <label class="check-label"><input type="checkbox" id="chk-tool" checked /> Tool</label>
       </div>
     </div>
     <canvas id="preview-canvas"></canvas>
